@@ -51,7 +51,7 @@ The EKF and every output come from the simulation. Each input row is split into 
 
 These come from what the board logs:
 
-- **IMU data is averaged per row:** 10 Hz on the pad, 300 Hz in flight. Velocity and attitude
+- **IMU data is averaged per row:** 10 Hz on the pad, `NAV_LOG_FLIGHT_HZ` in flight (500 Hz now). Flight 2 got only about 140 rows/s in flight: the nav loop was too slow then (fixed in December 2026). Velocity and attitude
   changes are kept exactly, but short peaks are smoothed.
   - Launch detection can come up to one pad row (100 ms) later than on the board.
   - Making the pad thresholds stricter than the board's has no effect inside a row.
