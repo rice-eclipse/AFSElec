@@ -1,7 +1,7 @@
 # AFS Flight Data Viewer
 
-Interactive viewer for the flight computer's SD-card logs (`flights/flight_NNN.csv` sensor logs and
-`flights/nav_NNN.csv` navigation logs). It also opens any other CSV that has a time column.
+Interactive viewer for the flight computer's SD-card logs (`flights/nav_NNN.csv` navigation logs, and
+the speed test's raw sensor logs, `speedTestLog/log_NNN.csv` as set by `LOG_PREFIX`). It also opens any other CSV that has a time column.
 
 ```
 pip install -r requirements.txt
