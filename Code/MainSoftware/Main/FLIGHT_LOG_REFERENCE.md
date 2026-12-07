@@ -12,7 +12,10 @@ All numbers below are the current defaults in [config.h](config.h). If a setting
 |---|---|---|
 | Boot tests | Each sensor and the SD card are tested. **Green LED** turns on if every test passes and every sensor starts. | a few seconds |
 | Magnetometer calibration (`RUN_MAG_CAL`, optional) | With the rocket fully assembled: tabs flap left-right = start; 3 s later **turn the rocket through every orientation** for 30 s (yellow LED on). Every 5 s the serial port shows the coverage so far and which parts of the rocket still need to point **north-and-down** (along Earth's field). A least-squares fit of all ~1500 samples follows: an ellipsoid (hard + soft iron) if every axis pointed both ways, otherwise a sphere (hard iron only). Left-right twice = saved to `cal/mag_cal.txt`; held left 2 s (red LED) = failed (coverage under 50 %, or the corrected field strength varies more than 5 %), see the serial port. Every boot loads `cal/mag_cal.txt` (`MAG_CAL_LOAD`), so do it once, and again only when the hardware changes. Turn it off for flights. | ~40 s |
-| Servo sweep | Every servo sweeps ±10° around its center. | 10 s |
+| Speed test (`RUN_SPEED_TEST`, `RUN_SPEED_TEST_NAV`, optional, bench) | Every sensor at full rate logged to `speedTestLog/log_NNN.csv` (`LOG_PREFIX`), then the same again with all the in-flight navigation calculations running, and a rate / CPU-load report on the serial port. Turn off for flights. | 30 s each (`RECORD_DURATION_MS`) |
+| Servo sweep (`RUN_SERVO_SWEEP`, optional) | Every servo sweeps ±10° around its center. | 5 s (`SERVO_SWEEP_MS`) |
+| Servo tuning console (`RUN_SERVO_TUNE`, optional) | Set each servo's pulse width over the serial port, until `Done.` is sent. | as long as needed |
+| Start delay (`NAV_START_DELAY_MS`) | Waits before navigation starts, e.g. to finish setting the rocket on the rail (alignment needs it still). Servos released. | 5 s |
 | Alignment (`phase` = 1) | **Keep the rocket still.** Sensors are averaged for 0.5 s, then the EKF starts and learns the gyro biases. If the board moves (raw gyro or accelerometer off its recent average by more than `PAD_STILL_*`), nothing is learned and the 5 s **start over**; the serial port prints `Alignment: board moved ... restarting`. The KX134 is checked against the ICM45686 here. | 5 s of stillness |
 | Pad (`phase` = 2, LAUNCHPAD) | Waiting for launch. Pad hold keeps the EKF from drifting (see §2). Servos go to center for 2 s, then are released to save power. **Blue LED** = pitch and yaw both under 10°. | as long as needed |
 | Ready signals on the fin tabs | **1.** When nav lock (the blue LED) has held for 1 s: tabs **left 1 s, right 1 s**, center = good nav lock. **2.** Then, as soon as pad hold is holding (rocket still for 0.5 s; it waits as long as it takes): **left 1 s, right 1 s** again = pad hold on. **3.** Then the **navigation calibration is re-run on the rail** (`PAD_RECAL_ENABLE`): 0.5 s still to average the sensors, the filter restarts from them (tilt from gravity, heading from the magnetometer, altitude zero), then 5 s of pad hold to learn the biases; moving restarts the step. When done: **left, right, left, right** = re-calibrated, and a block is added to `cal/nav_cal.txt`. The servos are released between and after. **No movement = no lock** (the nose leans more than 10°, `NAV_LOCK_DEG`). **Only one left-right = the rocket isn't still enough for pad hold.** Each plays once per power-up. Visible in the log as `tab_us` 1401 / 1579 (PWM1 at ±10°). | 2.5 s, 2.5 s, ~6 s + 4.5 s |
@@ -53,7 +56,7 @@ Either of these:
 - The EKF switches to flight mode.
 - All servos are driven to center and held.
 - Pad hold stops.
-- Logging switches to 300 Hz.
+- Logging switches to 500 Hz (`NAV_LOG_FLIGHT_HZ`).
 - Roll control (if on) starts counting its roll angle from 0. The rocket's orientation on the pad is roll 0.
 
 ### POWERED_ASCENT → CRUISING (burnout)
@@ -115,7 +118,7 @@ Either of two ways (**OR**):
 | ~0.17 s | Roll control (if on) starts: just past rail exit, once qbar ≥ 150 Pa |
 | burn time + ~0.1 s | CRUISING logged |
 | burnout + 0.3 s | Roll test (if on) starts |
-| burnout + ~5 s | Roll test ends (climb rate below 15 m/s), tabs centered |
+| burnout + ~5–6 s | Roll test ends (climb rate below 10 m/s, or 6.5 s after burnout), tabs centered |
 | burnout + ~6.5 s | Apogee |
 | apogee + ~0.3 s | DESCENT logged |
 | touchdown (impact, if > 4 g) or touchdown + 3 s | LANDED logged |
@@ -123,7 +126,9 @@ Either of two ways (**OR**):
 ### Bench testing (serial `state` command)
 
 - With `NAV_SERIAL_STATE_CMD = true`, sending `state` on the serial port moves to the next state.
-- With `NAV_SERIAL_STATE_MANUAL = true` as well, the automatic checks are paused, and the roll truly still (raw gyro and accelerometer within `PAD_STILL_GYRO_DPS` / `PAD_STILL_ACCEL_G` of their own ~2 s average, so a wrong bias estimate can't lock it out) be `false` for flight.**
+- With `NAV_SERIAL_STATE_MANUAL = true` as well, the automatic checks are paused, so the state only changes on `state`. Otherwise a still board in CRUISING would "reach apogee" about 1.3 s later.
+- In bench mode (both on), roll control assumes a speed of 40 m/s (`ROLL_CTRL_BENCH_SPEED_MPS`) and skips its dynamic-pressure check, so the tabs respond when you rotate the board.
+- **Both must be `false` for flight**: manual mode stops launch detection.
 
 ---
 
@@ -131,12 +136,12 @@ Either of two ways (**OR**):
 
 | Feature | What it does | Shown in |
 |---|---|---|
-| **Pad hold** | While on the pad and truly still (rotation under 3°/s, acceleration within 1 g ± 0.05 g), the EKF is told 100 times a second that the rocket isn't moving, and which way its nose leans: with `PAD_HOLD_TILT_FROM_GRAVITY` (default) the averaged accelerometer is taken as straight up, so the EKF measures the rail's lean itself and starts the flight from it (nothing to set; ~0.06° of error per mg of sideways accel bias). With it off, the lean is held at `PAD_HOLD_PITCH_DEG` / `PAD_HOLD_YAW_DEG`, which must then match the rail. Roll is left free. Its altitude zero slowly follows weather pressure changes, with a 20 s time constant. Moments when the rocket is moved are skipped. | `north_m`, `east_m`, `alt_m` stay near 0; `pitch_deg`, `yaw_deg`, `tilt_deg` show the rail's lean |
+| **Pad hold** | While on the pad and truly still (raw gyro within 10°/s and raw accelerometer within 0.1 g of their own ~2 s averages: `PAD_STILL_GYRO_DPS`, `PAD_STILL_ACCEL_G`, `STILL_REF_TAU_S`), the EKF is told 100 times a second that the rocket isn't moving, and which way its nose leans: with `PAD_HOLD_TILT_FROM_GRAVITY` (default) the averaged accelerometer is taken as straight up, so the EKF measures the rail's lean itself and starts the flight from it (nothing to set; ~0.06° of error per mg of sideways accel bias). With it off, the lean is held at `PAD_HOLD_PITCH_DEG` / `PAD_HOLD_YAW_DEG`, which must then match the rail. Roll is left free. Its altitude zero slowly follows weather pressure changes, with a 20 s time constant. Moments when the rocket is moved are skipped. | `north_m`, `east_m`, `alt_m` stay near 0; `pitch_deg`, `yaw_deg`, `tilt_deg` show the rail's lean |
 | **High-g blend** | The ICM45686 accelerometer (±16 g) is used alone below **13 g** on the KX134. The KX134 is used alone above **15 g**. In between they're mixed linearly, so the EKF never sees a step when the source changes. The gyro always comes from the ICM45686. Turned off for the flight if the two accelerometers disagree by more than 0.25 g during alignment. | `high_g`, `high_g_accel_g` |
-| **Barometer lockout** | Between **Mach 0.9 and 1.1** the barometer isn't used by the EKF, because shock waves corrupt its reading. Not reached by this rocket (peak about Mach 0.34). | `baro_locked` |
-| **Roll test** (`ROLL_TEST_ENABLE`) | During CRUISING, all four fin tabs (PWM1–4) get the same angle in **doublets**: +A for 0.3 s, then −A for 0.3 s, then center for 0.4 s, repeated once a second. Each doublet aims for a roll rate (90, then 180°/s, in turn): A = rate / (`ROLL_FIT_RATE_PER_DEG_PER_MPS` × speed), kept between 0.5° and 8°, and fixed for the whole doublet. Typical: 0.5° at 75 m/s up to ~1.5° at 25 m/s. The tabs are that effective: about 3.6°/s of roll per degree of tab per m/s, so ~300°/s per degree at burnout. It ends when the climb rate drops below 15 m/s, 6.5 s after burnout, or at apogee, whichever comes first. It **aborts** for good if the roll rate stays over 480°/s for 50 ms. Fit the result with `AFS_Matlab/FinTabSim/afs_fit_roll_test.m` (§6). | `tab_deg`, `tab_us`, `roll_test`, `doublet` |
+| **Barometer lockout** | Between **Mach 0.9 and 1.1** the barometer isn't used by the EKF, because shock waves corrupt its reading. Not reached by this rocket (peak about Mach 0.25). | `baro_locked` |
+| **Roll test** (`ROLL_TEST_ENABLE`) | During CRUISING, all four fin tabs (PWM1–4) get the same angle in **doublets**: +A for 0.3 s, then −A for 0.3 s, then center for 0.4 s, repeated once a second. Each doublet aims for a roll rate (180, then 360°/s, in turn, `ROLL_TEST_RATES_DPS`): A = rate / (`ROLL_FIT_RATE_PER_DEG_PER_MPS` × speed), kept between 1° and 8°, and fixed for the whole doublet. Typical: 1° (the minimum) and ~1.7° at 83 m/s, up to ~3° and ~5.5° at 25 m/s. The tabs are that effective: Flight 2's roll test measured about 2.6°/s of roll per degree of tab per m/s (`roll_params.h`), so ~215°/s per degree at burnout. It ends when the climb rate drops below 10 m/s, 6.5 s after burnout, or at apogee, whichever comes first. It **aborts** for good if the roll rate stays over 480°/s for 50 ms. Fit the result with `AFS_Matlab/FinTabSim/afs_fit_roll_test.m` (§6). | `tab_deg`, `tab_us`, `roll_test`, `doublet` |
 | **Roll control** (`ROLL_CTRL_ENABLE`) | Holds roll at 0 (the pad orientation) with all four tabs, from just after rail exit (qbar ≥ 150 Pa) to apogee. Roll angle = the roll gyro integrated from launch. Every 10 ms: wanted roll rate = 10 × roll error (+ the command's own rate), tab = wanted rate / (`ROLL_FIT_RATE_PER_DEG_PER_MPS` × speed) + trim + integral. Optional roll program (`ROLL_PROGRAM_ENABLE`): 0 → 90° at 2.0 s → 0 at 3.5 s after launch, each move at 180°/s. **Aborts** for good (tabs centered) if the roll rate stays over 450°/s, or the roll error over 60°, for 0.2 s. Only builds with a measured `roll_params.h`. Expected (6DOF sim with the firmware code): ±3° RMS hold; the program peaks ~20° off during each move. | `tab_deg`, `tab_us`, `roll_ctrl`, `roll_angle_deg`, `roll_cmd_deg` |
-| **After apogee: leveling + velocity prior** | Nothing measures horizontal motion, so a tilt error would make gravity leak sideways and `vn`/`ve` grow without limit. In DESCENT and LANDED, two fixes run. **Leveling:** 100 times a second, the averaged accelerometer direction is given to the EKF as "up", which corrects the tilt. It's weighted gradually, not on/off. It gets full weight when the IMU has been still (rotation under 5°/s, acceleration within 1 g ± 0.05 g), and less the more it moved (1/25 weight at twice those limits). Motion is remembered for about 1 s, so a rocket swinging under the parachute gets little weight even at the ends of each swing, where it briefly stops rotating but is most tilted. **Velocity prior (DESCENT):** horizontal velocity is pulled smoothly toward 0 at every tick, ± 10 m/s (real wind drift is allowed). **Landed hold (LANDED):** every tick, velocity is set to 0 (± 0.05 m/s) and rotation to 0, which re-learns the gyro bias so heading and roll stop drifting. The rotation part is weighted by recent motion like leveling, so tumbling right after touchdown isn't taken as gyro bias. These updates, and leveling after landing, may only change velocity, gyro bias and attitude. So the position stays where the rocket landed. Tilt settles within a few seconds as leveling removes any error left from the descent. The prior pulls real wind drift toward 0 too, so `vn`/`ve` under the parachute read somewhat low. | `tilt_deg` matches how the rocket lies; `vn`, `ve`, `north_m`, `east_m` stay bounded after landing |
+| **After apogee: leveling + velocity prior** | Nothing measures horizontal motion, so a tilt error would make gravity leak sideways and `vn`/`ve` grow without limit. In DESCENT and LANDED, two fixes run. **Leveling:** 100 times a second, the averaged accelerometer direction is given to the EKF as "up", which corrects the tilt. It's weighted gradually, not on/off. It gets full weight when the IMU has been still (rotation under 5°/s, acceleration within 1 g ± 0.1 g), and less the more it moved (1/25 weight at twice those limits). Motion is remembered for about 1 s, so a rocket swinging under the parachute gets little weight even at the ends of each swing, where it briefly stops rotating but is most tilted. **Velocity prior (DESCENT):** horizontal velocity is pulled smoothly toward 0 at every tick, ± 10 m/s (real wind drift is allowed). **Landed hold (LANDED):** every tick, velocity is set to 0 (± 0.05 m/s) and rotation to 0, which re-learns the gyro bias so heading and roll stop drifting. The rotation part is weighted by recent motion like leveling, so tumbling right after touchdown isn't taken as gyro bias. These updates, and leveling after landing, may only change velocity, gyro bias and attitude. So the position stays where the rocket landed. Tilt settles within a few seconds as leveling removes any error left from the descent. The prior pulls real wind drift toward 0 too, so `vn`/`ve` under the parachute read somewhat low. | `tilt_deg` matches how the rocket lies; `vn`, `ve`, `north_m`, `east_m` stay bounded after landing |
 | **Servo power** | Released on the pad after 2 s at center. Held at center from launch. The roll test moves the tabs during coast. Released again after landing. | `tab_us` = 0 while released |
 
 ---
@@ -146,10 +151,12 @@ Either of two ways (**OR**):
 | When | Rows per second |
 |---|---|
 | Alignment, LAUNCHPAD, LANDED | 10 (`NAV_LOG_IDLE_HZ`) |
-| POWERED_ASCENT, CRUISING, DESCENT | 300 (`NAV_LOG_FLIGHT_HZ`) |
+| POWERED_ASCENT, CRUISING, DESCENT | 500 (`NAV_LOG_FLIGHT_HZ`) |
 | Any state change | one extra row immediately |
 
-Every sensor runs at full speed and the EKF uses every sample all the time. The log rate only sets how often a snapshot is written.
+Every sensor runs at full speed all the time, and the EKF integrates every IMU sample (about 4,000 a second). The magnetometer and barometer are fused at up to 100 Hz each (`magFusePeriodS` / `baroFusePeriodS` in `NavEKF::Config`). The log rate only sets how often a snapshot is written.
+
+If you raise `NAV_LOG_FLIGHT_HZ`, check that `dropped` stays 0 in a bench test at the flight rate (serial `state` command). The SD card and the CSV formatting on core 1 set the limit. `NAV_QUEUE_LEN` (128 rows) buffers 0.25 s at 500 Hz.
 
 ---
 
@@ -242,8 +249,8 @@ Every sensor runs at full speed and the EKF uses every sample all the time. The 
 | `ekf_load_pct` | Share of time since the previous row spent in EKF calculations, % of core 0 |
 | `ekf_max_us` | Longest single EKF calculation since the previous row, µs |
 | `imu_n` | IMU samples used by the EKF since navigation started (running total) |
-| `baro_n` | Barometer readings used by the EKF (running total; readings skipped during the lockout aren't counted) |
-| `mag_n` | Magnetometer readings used by the EKF (running total) |
+| `baro_n` | Barometer readings given to the EKF (running total; readings skipped during the lockout aren't counted). The EKF fuses at most 100 of them a second. |
+| `mag_n` | Magnetometer readings given to the EKF (running total). The EKF fuses at most 100 of them a second. |
 | `dropped` | Rows lost because the SD logger fell behind (running total). Doesn't include SD write errors. |
 
 ### Temperatures and power
@@ -254,19 +261,19 @@ All are the latest readings when the row was written. They're empty until a sens
 |---|---|
 | `imu_temp_c` | ICM45686 die temperature, °C. Read with every IMU sample. |
 | `baro_temp_c` | MS5611 temperature, °C. Measured once every 10 pressure readings (`BARO_TEMP_EVERY`). |
-| `board_temp_c` | TMP117 board temperature, °C. The most accurate air/board temperature, ±0.1 °C. Read by the logger 50 times a second (`NAV_TEMP_HZ`). The INA219 columns (`bus_v`, `current_ma`, `power_mw`) are read 200 times a second (`NAV_POWER_HZ`). Each row has the latest values. |
-| `bus_v` | INA219 supply voltage, V. Read by the logger 10 times a second. |
-| `current_ma` | INA219 current draw, mA. Read by the logger 10 times a second. |
-| `power_mw` | INA219 power draw, mW. Read by the logger 10 times a second. |
+| `board_temp_c` | TMP117 board temperature, °C. The most accurate air/board temperature, ±0.1 °C. Read by the logger 50 times a second (`NAV_TEMP_HZ`). |
+| `bus_v` | INA219 supply voltage, V. Read by the logger 200 times a second (`NAV_POWER_HZ`). |
+| `current_ma` | INA219 current draw, mA. Read by the logger 200 times a second. |
+| `power_mw` | INA219 power draw, mW. Read by the logger 200 times a second. |
 
-The TMP117 and INA219 are read by the logger task on core 1, not by the nav task, so their slow I2C reads never delay the EKF. Their values can be up to about 0.1 s old plus the logger's queue delay. That's fine for temperature and power, which change slowly.
+The TMP117 and INA219 are read by the logger task on core 1, not by the nav task, so their slow I2C reads never delay the EKF. Each row has the latest values: up to 20 ms old for the temperature and 5 ms for power, plus the logger's queue delay. In flight (500 rows/s) a power reading spans 2–3 rows. On the pad (10 rows/s) only every 20th reading is logged.
 
 ---
 
 ## 6. Notes for analysis
 
 - **Use `t_us` for time.** Row spacing changes with the flight state, and there are extra rows at state changes.
-- **Averaged columns lag slightly.** The rate and acceleration columns are averages over the interval up to each row, so treat them as half an interval (about 1.7 ms at 300 Hz) earlier than the other columns in the same row.
+- **Averaged columns lag slightly.** The rate and acceleration columns are averages over the interval up to each row, so treat them as half an interval (about 1 ms at 500 Hz) earlier than the other columns in the same row.
 - **Roll acceleration:** differentiate `q_dps` (or `roll_rate_dps`) with smoothing, for example a Savitzky–Golay filter over 20–40 ms.
 - **Roll test fit:** in MATLAB, from `AFS_Matlab/FinTabSim`, run `afs_fit_roll_test('path/to/nav_NNN.csv')`. It fits `roll_accel = B_δ·qbar·tab_deg − B_p·(qbar/V)·roll_rate + B₀·qbar` to the roll-test rows, including the servo delay. It prints the result, plots the checks (per-doublet L_δ against `qbar_pa` should be a straight line through 0), and **writes `roll_params.h`** for the firmware. Rebuild, set `ROLL_CTRL_ENABLE`, and the controller uses the measured values.
   - What the controller uses is the ratio B_δ/B_p (steady roll rate per degree of tab per m/s) and the trim. On simulated flights these come out within ~3% of the truth, sign included. B_δ and B_p on their own come out 10–20% low, because the servo's dynamics are lumped into a delay and a lag.
