@@ -51,7 +51,7 @@ The steps run in order (see `Main.cpp`); each can be switched in `config.h`:
 **Performance** (bench, speed test with navigation):
 - The filter takes about **3,900 IMU samples a second** at about **21 % of core 0**.
 - The magnetometer and barometer are each fused at up to 100 Hz (`magFusePeriodS` / `baroFusePeriodS` in `NavEKF::Config`). Each fusion needs a full 15×15 covariance step.
-- The SD card keeps up with about 2,400 short rows a second.
+- The SD card can keep up to about 1,000 short rows a second(Usually limited to a lower value than that by NAV_LOG_FLIGHT_HZ).
 
 ---
 
