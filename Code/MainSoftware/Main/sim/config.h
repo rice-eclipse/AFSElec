@@ -1,33 +1,79 @@
-/**
+﻿/**
  * config.h - Every tunable setting for the flight computer firmware in one place.
  */
 #pragma once
 
 #include <stdint.h>
 #include "FreeRTOS.h"
+#include "roll_params.h"   // measured roll response (written by AFS_Matlab/FinTabSim/afs_fit_roll_test.m)
 
 // ============================================================================
-// Startup bench tests: set each one to true/false to run it at boot or skip it
+// BOOT TIMELINE: everything that runs at power-up, top to bottom. Switch each step on or off here.
 // ============================================================================
-constexpr bool RUN_ICM45686_TEST  = true;
-constexpr bool RUN_KX134_TEST     = true;
-constexpr bool RUN_MMC5983MA_TEST = true;
-constexpr bool RUN_MS5611_TEST    = true;
-constexpr bool RUN_TMP117_TEST    = true;
-constexpr bool RUN_INA219_TEST    = true;
-constexpr bool RUN_SDCARD_TEST    = true;    // non-destructive: works in a _sdtest folder, then deletes it
-constexpr bool RUN_FREERTOS_TEST  = false;
+// 1. Bench tests, in this order, then a summary table. Each prints only FAIL lines and its result
+//    line unless its VERBOSE_ switch is on (then every PASS line and the sample readings too).
+constexpr bool RUN_ICM45686_TEST  = true;   constexpr bool VERBOSE_ICM45686_TEST  = false;  // 6-DoF IMU
+constexpr bool RUN_KX134_TEST     = true;   constexpr bool VERBOSE_KX134_TEST     = false;  // high-g accelerometer
+constexpr bool RUN_MMC5983MA_TEST = true;   constexpr bool VERBOSE_MMC5983MA_TEST = false;  // magnetometer
+constexpr bool RUN_MS5611_TEST    = true;   constexpr bool VERBOSE_MS5611_TEST    = false;  // barometer
+constexpr bool RUN_TMP117_TEST    = true;   constexpr bool VERBOSE_TMP117_TEST    = false;  // board temperature
+constexpr bool RUN_INA219_TEST    = true;   constexpr bool VERBOSE_INA219_TEST    = false;  // voltage / current
+constexpr bool RUN_SDCARD_TEST    = true;   constexpr bool VERBOSE_SDCARD_TEST    = false;  // non-destructive: works in a _sdtest folder, then deletes it
+constexpr bool RUN_FREERTOS_TEST  = false;  constexpr bool VERBOSE_FREERTOS_TEST  = false;  // both cores, queues, timing
+constexpr bool RUN_RFM95W_TEST    = false;   constexpr bool VERBOSE_RFM95W_TEST   = false;  // only if RADIO_ENABLED
+constexpr bool RFM95W_TEST_TRANSMIT = false;                                                       // RFM95W test also sends one 2 dBm packet (keep an antenna on)
+constexpr bool RUN_EKF_TEST       = false;  constexpr bool VERBOSE_EKF_TEST       = false;  // simulated flight through the EKF (~1 s)
 
-// Verbose: true = print every PASS line and the sample readings,
-//          false = print only FAIL lines, diagnostics and each test's one-line result
-constexpr bool VERBOSE_ICM45686_TEST  = false;
-constexpr bool VERBOSE_KX134_TEST     = false;
-constexpr bool VERBOSE_MMC5983MA_TEST = false;
-constexpr bool VERBOSE_MS5611_TEST    = false;
-constexpr bool VERBOSE_TMP117_TEST    = false;
-constexpr bool VERBOSE_INA219_TEST    = false;
-constexpr bool VERBOSE_SDCARD_TEST    = false;
-constexpr bool VERBOSE_FREERTOS_TEST  = false;
+// 2. Every sensor set to its fastest rate; the radio set up (always runs)
+constexpr bool     RADIO_ENABLED      = false;   // RFM95W on GPIO 0-3/10/11 (the LEDs are then not driven)
+
+// 2b. Magnetometer hard/soft-iron calibration (mag_cal.h). Turn it on, power up with the rocket fully
+//     assembled (battery, servos, everything that will fly), and when the tabs flap left-right:
+//     slowly turn the rocket through EVERY orientation (figure-eights, nose up/down/sideways, rolled)
+//     for MAG_CAL_MS. Result on the tabs: left-right twice = saved; held left for 2 s = failed (see the
+//     serial port). The result is saved to cal/mag_cal.txt and loaded at every boot afterwards, so
+//     this only needs redoing when the hardware changes. Turn it back off for flights.
+constexpr bool     RUN_MAG_CAL        = false;
+constexpr uint32_t MAG_CAL_MS         = 30'000;   // how long to turn the rocket
+constexpr uint32_t MAG_CAL_COUNTDOWN_MS = 3000;   // after the start signal, before measuring
+constexpr bool     MAG_CAL_LOAD       = true;     // apply cal/mag_cal.txt at boot if it exists
+// The fit (mag_fit.h) uses every sample, least squares: an ellipsoid (hard iron + per-axis scale)
+// when every axis pointed both ways along the field, otherwise a sphere (hard iron only). Every 5 s
+// the serial port shows the coverage so far and which directions are still missing.
+constexpr uint32_t MAG_CAL_SAMPLES        = 1500;    // samples kept (spread evenly over MAG_CAL_MS)
+constexpr float    MAG_CAL_MIN_COVERAGE   = 50.0f;   // % of 26 directions reached, or it fails
+constexpr float    MAG_CAL_MAX_SPREAD_PCT = 5.0f;    // corrected field strength 1-sigma, % of mean, or it fails
+// Calibration files on the SD card (plain text, "key = value"):
+//   cal/mag_cal.txt  magnetometer hard/soft iron (written by the routine above, read at boot)
+//   cal/nav_cal.txt  every navigation calibration (power-up alignment, pad re-calibration) appended:
+//                    biases, attitude, pad pressure/temperature, field, offsets
+constexpr const char* CAL_DIR      = "cal";
+constexpr const char* MAG_CAL_FILE = "cal/mag_cal.txt";
+constexpr const char* NAV_CAL_FILE = "cal/nav_cal.txt";
+
+// 3. Speed test: all sensors at full rate logged to flights/flight_NNN.csv, then a rate report
+constexpr bool     RUN_SPEED_TEST     = false;
+constexpr bool     RUN_SPEED_TEST_NAV = false;   // (firmware only)
+constexpr uint32_t RECORD_DURATION_MS = 10'000;   // how long it records
+
+// 4. Servo sweep: PWM1-PWM8 swept +-SERVO_SWEEP_DEG around their centers
+constexpr bool     RUN_SERVO_SWEEP    = true;
+constexpr uint32_t SERVO_SWEEP_MS     = 5'000;   // how long it sweeps
+
+// 5. Servo tuning console on the serial port (waits until "Done." is sent)
+constexpr bool     RUN_SERVO_TUNE     = false;
+
+// 5b. Wait before navigation starts (0 = start right away), e.g. time to finish setting the rocket
+//     on the rail after the sweep: alignment needs it still. The servos are released while waiting.
+constexpr uint32_t NAV_START_DELAY_MS = 5'000;   
+
+// 6. Navigation, forever: alignment (keep still), then LAUNCHPAD -> ... -> LANDED, logged to
+//    flights/nav_NNN.csv. Options while it runs:
+constexpr bool     ROLL_TEST_ENABLE        = true;   // fin tab doublets during coast (see Roll test)
+constexpr bool     ROLL_CTRL_ENABLE        = false;   // roll hold on the fin tabs (see Roll control); not with ROLL_TEST_ENABLE
+constexpr bool     TELEMETRY_ENABLED       = false;   // RFM95W downlink of the EKF state, as fast as the radio allows (ground station: Code/GroundStation)
+constexpr bool     NAV_SERIAL_STATE_CMD    = false;  // bench only, OFF for flight: "state" on serial = next flight state
+constexpr bool     NAV_SERIAL_STATE_MANUAL = false;  // bench only, OFF for flight: also pause the automatic detectors
 
 // ============================================================================
 // Sensors
@@ -51,8 +97,6 @@ constexpr uint8_t  BARO_TEMP_EVERY = 10;     // MS5611: one temperature conversi
 // ============================================================================
 // Recording
 // ============================================================================
-constexpr bool     RUN_SPEED_TEST     = false;   // false = skip the max-rate test and go straight to navigation
-constexpr uint32_t RECORD_DURATION_MS = 10'000;  // sensor loop runs this long, then stops
 constexpr uint32_t SAMPLE_QUEUE_LEN   = 512;     // snapshots buffered between the sensor and logger tasks
 
 // Each run gets a new file (flights/flight_000.csv, flight_001.csv, ...), so nothing is overwritten
@@ -62,10 +106,7 @@ constexpr const char* LOG_SUFFIX = ".csv";
 // ============================================================================
 // Servos (PWM1-PWM8): swept +-SERVO_SWEEP_DEG around each center before navigation starts
 // ============================================================================
-constexpr bool     RUN_SERVO_SWEEP     = true;
-constexpr bool     RUN_SERVO_TUNE      = false;    // serial servo tuning console after the sweep (waits for "Done.")
 constexpr uint32_t SERVO_TUNE_IDLE_MS  = 300;     // a typed line also ends after this long with no characters
-constexpr uint32_t SERVO_SWEEP_MS      = 180'000;  // total sweep time
 constexpr float    SERVO_SWEEP_DEG     = 10.0f;   // sweep is center - this .. center + this
 constexpr uint32_t SERVO_SWEEP_HALF_MS = 1000;    // time to go from one end of the sweep to the other
 constexpr uint32_t SERVO_UPDATE_MS     = 20;      // pulse width update period (one 50 Hz frame)
@@ -79,6 +120,35 @@ constexpr uint32_t SERVO_PWM_HZ        = 50;
 constexpr bool     SERVO_RELEASE_ON_PAD        = true;
 constexpr uint32_t SERVO_PAD_CENTER_MS         = 2000;   // time to reach center before releasing
 constexpr bool     SERVO_RELEASE_AFTER_LANDING = true;
+
+// Ready signals on the fin tabs (ROLL_TEST_SERVOS, pad_indicator.h), each once per power-up, on the pad:
+//   1. when nav lock (|pitch| and |yaw| < NAV_LOCK_DEG, the blue LED) has held for SERVO_INDICATE_LOCK_MS:
+//      left 1 s, right 1 s                                           = good nav lock
+//   2. then, whenever pad hold is holding (PAD_HOLD on, rocket still for 0.5 s; it waits as long as
+//      it takes, straight after 1 if it already is): left 1 s, right 1 s again   = pad hold too
+//   3. then (PAD_RECAL_ENABLE) the navigation calibration is re-run on the rail (see below); when it
+//      is done: left, right, left, right                             = re-calibrated
+// After each: back to center (and released, if SERVO_RELEASE_ON_PAD). No movement = no lock yet;
+// one left-right only = locked, but the rocket isn't still enough for pad hold. Stops at launch.
+constexpr bool     SERVO_INDICATE_ENABLE       = true;
+constexpr float    SERVO_INDICATE_DEG          = 10.0f;  // left = -this, right = +this
+constexpr uint32_t SERVO_INDICATE_STEP_MS      = 1000;   // each left / right
+constexpr uint32_t SERVO_INDICATE_GAP_MS       = 500;    // centered between the two signals, and at the end
+constexpr uint32_t SERVO_INDICATE_LOCK_MS      = 1000;   // nav lock must hold this long first
+
+// Pad re-calibration: after the pad hold signal, with the rocket standing still on the rail, the
+// navigation calibration is run again from scratch, like at power-up: the sensors are averaged for
+// NAV_ALIGN_AVG_MS of stillness, the filter is restarted from them (tilt from gravity, heading from
+// the magnetometer, altitude zero = pressure now), then it must hold still for NAV_ALIGN_MS while
+// pad hold learns the biases. Moving restarts the step it's in. Then signal 3, and a block is added
+// to cal/nav_cal.txt. If it launches first, the re-calibration is simply dropped.
+constexpr bool     PAD_RECAL_ENABLE            = true;
+
+// Biases frozen in flight: from launch until landed, no measurement may change the accel or gyro
+// bias, which keep the values learned on the pad. Nothing measures them well in flight, and a
+// disturbed sensor (magnetometer, accelerometer under the chute) would otherwise be "explained" as a
+// bias change. Pad hold and the landed hold still learn them on the ground.
+constexpr bool     FREEZE_BIASES_IN_FLIGHT     = true;
 
 // Pulse width per degree: 1100-1900 us = 90 deg on our servos.
 constexpr float    SERVO_US_PER_DEG    = 800.0f / 90.0f;
@@ -122,11 +192,28 @@ constexpr bool     LED_ACTIVE_HIGH = true;   // true = GPIO high turns the LED o
 constexpr float    NAV_LOCK_DEG    = 10.0f;
 
 // ============================================================================
+// RFM95W LoRa radio (external, pins in include/board_pins.h; RADIO_ENABLED and its test are at the top)
+//   GPIO 0-3 are shared with the indicator LEDs: while RADIO_ENABLED the LEDs are not driven.
+//   GPIO 10/11 (DIO0/RST) are shared with the external I2C connector, which is then unusable.
+// ============================================================================
+constexpr uint32_t RADIO_SPI_HZ         = 8'000'000;     // 10 MHz max
+constexpr uint32_t RADIO_FREQ_HZ        = 915'000'000;   // 902-928 MHz (US) or 863-870 MHz (EU)
+constexpr int      RADIO_TX_DBM         = 17;            // 2..17, or 20 (max 1% duty cycle)
+// Packet rate vs. range for the 43-byte telemetry packet (4/5, 8-symbol preamble, CRC on):
+//   SF7  500 kHz  ~22 ms  ~46 /s   shortest range       SF7  125 kHz  ~87 ms  ~11 /s
+//   SF7  250 kHz  ~44 ms  ~23 /s   (default)            SF9  125 kHz ~288 ms  ~3.5 /s  longest range of these
+// Each SF step up roughly doubles the time on air and adds ~2.5 dB of link margin; halving the
+// bandwidth does the same. The ground station (GroundStation/config.h) must use the same values.
+constexpr uint8_t  RADIO_SF             = 7;             // spreading factor 7..12: higher = longer range, slower
+constexpr uint32_t RADIO_BANDWIDTH_HZ   = 250'000;       // 7800, 10400, 15600, 20800, 31250, 41700, 62500, 125000, 250000, 500000
+constexpr uint8_t  RADIO_CODING_RATE    = 5;             // 4/5 .. 4/8
+constexpr uint16_t RADIO_PREAMBLE       = 8;             // symbols
+constexpr uint8_t  RADIO_SYNC_WORD      = 0x12;          // must match the ground station
+constexpr bool     RADIO_CRC            = true;
+
+// ============================================================================
 // Navigation (runs forever, after the speed test if it is on)
 // ============================================================================
-constexpr bool RUN_EKF_TEST     = false;    // simulated-flight EKF bench test at boot (~1 s)
-constexpr bool VERBOSE_EKF_TEST = false;
-
 // Alignment: the board must be still. Sensors are averaged for NAV_ALIGN_AVG_MS, the filter starts
 // (tilt from gravity, heading from the magnetometer), then stationary() updates run until
 // NAV_ALIGN_MS to learn the gyro biases. Navigation then runs forever.
@@ -139,6 +226,18 @@ constexpr uint32_t NAV_STATIONARY_HZ = 100;
 // false: stay in pad mode until NavEKF detects launch (> 2 g upward). Use this for real flights.
 constexpr bool NAV_FLIGHT_MODE_AFTER_ALIGN = false;
 
+// Stillness (alignment, pad hold, leveling, landed hold) is judged from the RAW gyro and
+// accelerometer: how far each reading is from its own recent average (time constant
+// STILL_REF_TAU_S), never from the filter's bias estimates. So a wrong bias estimate can't make a
+// still rocket look like it's moving and lock pad hold out of fixing it. A slow tilt (e.g. raising
+// the rail) still shows: the accelerometer lags its average. Alignment restarts if it moves.
+constexpr float STILL_REF_TAU_S = 2.0f;
+
+// Magnetometer in flight: true = heading only (it can't tilt the estimate, so a disturbed or
+// uncalibrated field can't leak gravity into the horizontal velocity); false = full 3D direction.
+// Either way it never changes the gyro bias. On the pad it is always heading only.
+constexpr bool  MAG_FLIGHT_HEADING_ONLY = true;
+
 // Pad hold: after alignment, while the flight state is LAUNCHPAD, the filter is told the rocket is
 // not moving (zero velocity, zero rotation, horizontal position = pad), so small sensor offsets and
 // noise don't make it drift. Each NAV_STATIONARY_HZ tick is only applied if the IMU really was
@@ -146,34 +245,54 @@ constexpr bool NAV_FLIGHT_MODE_AFTER_ALIGN = false;
 // isn't absorbed as gyro bias. The altitude reference also follows slow weather pressure changes,
 // so the altitude stays near 0 on the pad.
 constexpr bool  PAD_HOLD              = true;
-constexpr float PAD_STILL_GYRO_DPS    = 10.0f;    // max rotation rate counted as still
-constexpr float PAD_STILL_ACCEL_G     = 0.1f;   // max | |accel| - 1 g | counted as still
+constexpr float PAD_STILL_GYRO_DPS    = 10.0f;    // max raw gyro change from its recent average counted as still
+constexpr float PAD_STILL_ACCEL_G     = 0.1f;   // max raw accel change from its recent average counted as still
 constexpr float PAD_HOLD_POS_STD_M    = 0.05f;   // how tightly the horizontal position is held at 0
 constexpr float PAD_PRESSURE_TAU_S    = 20.0f;   // time constant of the pad pressure (altitude zero) follower
-// Pad hold also holds the rocket's pitch and yaw (logged pitch_deg / yaw_deg, i.e. which way the nose
-// leans) at these angles; roll is left free. They must match how the rocket really stands: on a
-// tilted rail set them to the rail's lean (yaw = toward north, pitch = toward east), otherwise the
-// filter starts the flight with that much tilt error. PAD_HOLD_TILT_STD_DEG = how tightly.
-constexpr bool  PAD_HOLD_TILT         = true;
-constexpr float PAD_HOLD_PITCH_DEG    = 0.0f;
-constexpr float PAD_HOLD_YAW_DEG      = 0.0f;
-constexpr float PAD_HOLD_TILT_STD_DEG = 0.5f;
+// Pad hold also holds the rocket's tilt (which way the nose leans: logged pitch_deg / yaw_deg); roll
+// is left free. The flight starts from this tilt, so an error here becomes x/y drift in flight.
+//   PAD_HOLD_TILT_FROM_GRAVITY = true:  the tilt is measured: on every pad hold tick the averaged
+//       accelerometer is taken as "straight up" (gravity), so whatever the rail angle is, the filter
+//       starts from it. Nothing to set. (Accurate to ~0.1 deg per 2 mg of horizontal accel bias.)
+//   PAD_HOLD_TILT_FROM_GRAVITY = false: the tilt is held at PAD_HOLD_PITCH_DEG / PAD_HOLD_YAW_DEG,
+//       which must then match the rail's lean (yaw = toward north, pitch = toward east).
+// PAD_HOLD_TILT_STD_DEG = how tightly (per tick).
+constexpr bool  PAD_HOLD_TILT              = true;
+constexpr bool  PAD_HOLD_TILT_FROM_GRAVITY = true;
+constexpr float PAD_HOLD_PITCH_DEG         = 0.0f;   // only if !PAD_HOLD_TILT_FROM_GRAVITY
+constexpr float PAD_HOLD_YAW_DEG           = 0.0f;   // only if !PAD_HOLD_TILT_FROM_GRAVITY
+constexpr float PAD_HOLD_TILT_STD_DEG      = 0.5f;
 
 // After apogee (DESCENT and LANDED), nothing measures horizontal motion, so any tilt error makes
 // gravity leak sideways and the horizontal velocity grows without limit. Two fixes:
-//   Leveling: whenever the IMU is still (or in a steady descent) the accelerometer only measures
+//   Leveling: when the IMU is still (or in a steady descent) the accelerometer only measures
 //             gravity, so its direction is fed to the EKF as "this way is up" (corrects tilt, so the
-//             leak stops). Checked NAV_STATIONARY_HZ times a second with its own stillness limits.
-//   Velocity prior: a weak "horizontal velocity is about 0" once a second, loose in descent (wind
-//             drift is real) and tighter after landing. Pulls built-up velocity back to 0.
+//             leak stops), NAV_STATIONARY_HZ times a second. Graded, not on/off: full weight
+//             (LEVEL_STD_DEG) within the stillness limits, and less the more it moves:
+//             std = LEVEL_STD_DEG * (1 + m^2), m = motion / limit (at 2x the limit: 1/25 weight).
+//             A swinging rocket's accelerometer points along the shock cord, so it gets little weight.
+//   Velocity prior: a weak "horizontal velocity is about 0", loose in descent (wind drift is real)
+//             and tighter after landing. Pulls built-up velocity back to 0. Applied smoothly at
+//             every tick, carrying as much information as one update of this std HVEL_PRIOR_HZ
+//             times a second.
 constexpr bool     LEVEL_WHEN_STILL      = true;
-constexpr float    LEVEL_STILL_GYRO_DPS  = 5.0f;    // max rotation rate counted as still
-constexpr float    LEVEL_STILL_ACCEL_G   = 0.05f;   // max | |accel| - 1 g | counted as still
-constexpr float    LEVEL_STD_DEG         = 2.0f;    // how much each leveling update is trusted
+constexpr float    LEVEL_STILL_GYRO_DPS  = 5.0f;    // rotation rate where the weight starts to drop
+constexpr float    LEVEL_STILL_ACCEL_G   = 0.1f;   // | |accel| - 1 g | where the weight starts to drop
+constexpr float    LEVEL_STD_DEG         = 2.0f;    // 1-sigma of each leveling update when still
+constexpr float    LEVEL_MOTION_TAU_S    = 1.0f;    // motion is remembered (fading) this long, so a
+                                                    // swing keeps the weight low for its whole cycle
 constexpr bool     HVEL_PRIOR            = true;
 constexpr float    HVEL_DESCENT_STD_MPS  = 10.0f;   // 1-sigma in DESCENT (covers wind drift)
 constexpr float    HVEL_LANDED_STD_MPS   = 1.0f;    // 1-sigma in LANDED
 constexpr uint32_t HVEL_PRIOR_HZ         = 1;
+// Landed hold: once LANDED, every NAV_STATIONARY_HZ tick tells the EKF the rocket is not moving
+// (velocity 0 in all axes) and not rotating (re-learns the gyro bias, so heading and roll stop
+// drifting). The rotation part is graded by recent motion like leveling (std x (1 + m^2)), so
+// tumbling or bouncing right after touchdown isn't taken as gyro bias. Replaces the velocity
+// prior after landing (HVEL_LANDED_STD_MPS is only used when this is off).
+constexpr bool     LANDED_HOLD              = true;
+constexpr float    LANDED_HOLD_VEL_STD_MPS  = 0.05f;   // 1-sigma of "velocity is 0"
+constexpr float    LANDED_HOLD_RATE_STD_DPS = 0.1f;    // 1-sigma of "rotation is 0" when still
 
 // Log rate (the filter always runs at the full IMU rate, and every sensor stays at its maximum rate):
 //   LAUNCHPAD, LANDED and alignment: NAV_LOG_IDLE_HZ
@@ -183,6 +302,11 @@ constexpr uint32_t HVEL_PRIOR_HZ         = 1;
 constexpr uint32_t    NAV_LOG_IDLE_HZ      = 10;
 constexpr uint32_t    NAV_LOG_FLIGHT_HZ    = 300;
 constexpr uint32_t    NAV_QUEUE_LEN        = 128;             // rows buffered for the logger (0.43 s at 300 Hz)
+// TMP117 board temperature and INA219 voltage/current/power are read by the logger task (core 1)
+// at these rates and written with every row (the latest values). The IMU and barometer
+// temperatures come with their sensors' readings.
+constexpr uint32_t    NAV_TEMP_HZ          = 50;    // TMP117: a new conversion every 15.5 ms (max ~64 Hz)
+constexpr uint32_t    NAV_POWER_HZ         = 200;   // INA219: a new conversion every ~1.06 ms (max ~940 Hz)
 constexpr uint32_t    NAV_STATUS_PERIOD_MS = 10'000;          // one status line on the serial port this often (0 = never)
 constexpr const char* NAV_LOG_PREFIX       = "flights/nav_";  // flights/nav_000.csv, nav_001.csv, ...
 
@@ -207,22 +331,22 @@ constexpr uint32_t MIN_COAST_MS          = 1000;    // no apogee earlier than th
 //            LANDED_IMPACT_AFTER_MS after apogee (so the parachute opening shock doesn't count).
 //            With a dual-deploy (main opened low), make LANDED_IMPACT_AFTER_MS longer than the time
 //            from apogee to main deployment.
-constexpr float    LANDED_VS_MPS         = 2.0f;    // settled: |vertical speed| below this,
-constexpr float    LANDED_ACCEL_TOL_G    = 0.5f;    //   |specific force| within 1 g +- this,
+constexpr float    LANDED_VS_MPS         = 1.0f;    // settled: |vertical speed| below this,
+constexpr float    LANDED_ACCEL_TOL_G    = 0.2f;    //   |specific force| within 1 g +- this,
 constexpr float    LANDED_GYRO_DPS       = 20.0f;   //   rotation below this,
 constexpr uint32_t LANDED_HOLD_MS        = 3000;    //   all for this long
 constexpr float    LANDED_IMPACT_G       = 4.0f;    // impact: |specific force| above this ...
 constexpr uint32_t LANDED_IMPACT_HOLD_MS = 5;       //   ... for this long ...
 constexpr uint32_t LANDED_IMPACT_AFTER_MS = 20'000; //   ... at least this long after apogee (DESCENT)
 
-// High-g takeover: the ICM45686 accelerometer clips at +-16 g, so once the KX134 (+-64 g) reads
-// more than HIGHG_SWITCH_G (|accel|), the ICM45686 accelerometer is ignored and the KX134 feeds the
-// EKF and the state machine until it drops below HIGHG_RETURN_G. The gyro always comes from the
-// ICM45686. On the pad both are averaged together: the KX134 gets the ICM45686's offset, and if
+// High-g blend: the ICM45686 accelerometer clips at +-16 g, so the KX134 (+-64 g) takes over
+// gradually as the KX134's |accel| rises: the ICM45686 alone below HIGHG_RETURN_G, the KX134 alone
+// above HIGHG_SWITCH_G, and a linear mix in between, so the EKF never sees a step when the source
+// changes. The gyro always comes from the ICM45686. On the pad both are averaged together: the KX134 gets the ICM45686's offset, and if
 // they differ by more than HIGHG_PAD_MAX_DIFF_G the takeover is disabled (axis mapping wrong).
 constexpr bool  HIGHG_ENABLE         = true;
-constexpr float HIGHG_SWITCH_G       = 15.0f;
-constexpr float HIGHG_RETURN_G       = 13.0f;
+constexpr float HIGHG_SWITCH_G       = 15.0f;   // KX134 alone above this
+constexpr float HIGHG_RETURN_G       = 13.0f;   // ICM45686 alone below this
 constexpr float HIGHG_PAD_MAX_DIFF_G = 0.25f;
 // KX134 axes -> IMU (ICM45686) axes, like MAG_AXIS / MAG_SIGN below:  imu_i = HIGHG_SIGN[i] * kx[HIGHG_AXIS[i]]
 //   KX134:    +x toward the nose (top of the board), +y left, +z out of the board
@@ -233,29 +357,71 @@ constexpr float HIGHG_SIGN[3] = {-1.0f, 1.0f, 1.0f};
 
 // Serial state command (bench testing): during navigation, sending "state" on the serial port moves
 // the flight state machine to the next state (LAUNCHPAD -> POWERED_ASCENT -> CRUISING -> DESCENT ->
-// LANDED). Ignored while aligning. Turn both OFF for flight.
+// LANDED). Ignored while aligning. Turn both OFF for flight. (Both switches are at the top of this file.)
 //   NAV_SERIAL_STATE_MANUAL = true:  the automatic detectors are paused, so the state only changes
 //                                    on "state" (otherwise e.g. a still board in CRUISING "reaches
 //                                    apogee" ~1.3 s later)
 //   NAV_SERIAL_STATE_MANUAL = false: "state" and the automatic detectors both work
-constexpr bool NAV_SERIAL_STATE_CMD    = false;
-constexpr bool NAV_SERIAL_STATE_MANUAL = false;
 
 // Roll test (roll_test.h): open-loop doublets on the fin tabs during coast, to measure roll
 // acceleration vs. tab deflection at different speeds. Every servo in ROLL_TEST_SERVOS gets the
 // same angle (the same angle on each tab rolls the same way); any other servo stays centered.
-// Timeline with the defaults (116 m/s at burnout, ~7.7 s coast): starts 0.3 s after burnout, one
-// doublet per second (+amp 0.3 s, -amp 0.3 s, center 0.4 s), amp 5/10/15 deg in turn, ends when
-// the climb rate drops below 15 m/s (about 1.5 s before apogee) -> about 6 doublets, 2 per amp.
-constexpr bool     ROLL_TEST_ENABLE      = true;
-constexpr int      ROLL_TEST_SERVOS[]    = {0, 1, 2, 3};   // servo indices: 0..3 = PWM1..PWM4 (fin tabs)
-constexpr uint32_t ROLL_TEST_START_MS    = 300;      // wait after burnout
-constexpr uint32_t ROLL_TEST_STEP_MS     = 300;      // each half of a doublet (+amp, then -amp)
-constexpr uint32_t ROLL_TEST_REST_MS     = 400;      // centered between doublets
-constexpr float    ROLL_TEST_AMPS_DEG[]  = {5.0f, 10.0f, 15.0f};   // doublet amplitudes, used in turn
-constexpr float    ROLL_TEST_STOP_VS_MPS = 15.0f;    // end (tab centered) below this climb rate, before apogee
-constexpr uint32_t ROLL_TEST_MAX_MS      = 6500;     // end at the latest this long after burnout
-constexpr float    ROLL_TEST_ABORT_DPS   = 360.0f;   // end for good if |roll rate| goes above this
+// The tabs are very effective: at a held tab angle the roll rate settles at about
+// ROLL_FIT_RATE_PER_DEG_PER_MPS * V per degree (sim prior ~3.6: ~300 deg/s per degree at 83 m/s).
+// So each doublet's amplitude is chosen for a target roll rate at the speed when it starts:
+//     amp = ROLL_TEST_RATES_DPS[k] / (|ROLL_FIT_RATE_PER_DEG_PER_MPS| * V), within MIN..MAX_DEG
+// After a fitted flight roll_params.h holds the measured value, so the next test aims better.
+// Timeline (83 m/s at burnout, ~6 s coast): starts 0.3 s after burnout, one doublet per second
+// (+amp 0.3 s, -amp 0.3 s, center 0.4 s), target rates 180/360 deg/s in turn (amp ~0.5 deg at
+// 83 m/s up to ~3 deg at 17 m/s), ends when the climb rate drops below 15 m/s -> about 5 doublets.
+// ROLL_TEST_ENABLE is at the top of this file.
+constexpr int      ROLL_TEST_SERVOS[]       = {0, 1, 2, 3};   // servo indices: 0..3 = PWM1..PWM4 (fin tabs)
+constexpr uint32_t ROLL_TEST_START_MS       = 300;      // wait after burnout
+constexpr uint32_t ROLL_TEST_STEP_MS        = 300;      // each half of a doublet (+amp, then -amp)
+constexpr uint32_t ROLL_TEST_REST_MS        = 400;      // centered between doublets
+constexpr float    ROLL_TEST_RATES_DPS[]    = {180.0f, 360.0f};   // target roll rate of each doublet, used in turn
+constexpr float    ROLL_TEST_MIN_DEG        = 1.0f;     // smallest amplitude (servo: 0.11 deg per us; smaller is lost in deadband)
+constexpr float    ROLL_TEST_MAX_DEG        = 8.0f;     // largest amplitude
+constexpr float    ROLL_TEST_SPEED_FLOOR_MPS = 10.0f;   // speed used for the amplitude never goes below this (bench: board at rest)
+constexpr float    ROLL_TEST_STOP_VS_MPS    = 10.0f;    // end (tab centered) below this climb rate, before apogee
+constexpr uint32_t ROLL_TEST_MAX_MS         = 6500;     // end at the latest this long after burnout
+constexpr float    ROLL_TEST_ABORT_DPS      = 480.0f;   // end for good if |roll rate| stays above this ...
+constexpr uint32_t ROLL_TEST_ABORT_HOLD_MS  = 50;       // ... for this long (a single gyro spike doesn't count)
+
+// Roll control (roll_control.h): holds the rocket's roll angle at 0 = its orientation on the pad,
+// with the fin tabs (every servo in ROLL_TEST_SERVOS gets the same angle). Roll angle = the
+// bias-corrected roll gyro integrated from launch. Control law, ROLL_CTRL_HZ times a second:
+//     e     = wrap(roll_cmd - roll)                     (shortest way, -180..180 deg)
+//     p_cmd = d(roll_cmd)/dt + KP*e                     (wanted roll rate, deg/s, limited to RATE_MAX)
+//     kv    = ROLL_FIT_RATE_PER_DEG_PER_MPS * V         (roll rate per degree of tab at this speed)
+//     I    += KI*e*dt / kv                              (integral, in tab degrees, limited to I_MAX)
+//     tab   = p_cmd/kv + ROLL_FIT_TRIM_DEG + I          (limited to DEF_MAX)
+// The 1/V schedule comes straight from the fitted roll response (roll_params.h), so the same gains
+// work at every speed. roll_cmd moves toward its target at no more than CMD_SLEW_DPS.
+// ROLL_CTRL_ENABLE is at the top of this file. Needs a measured roll_params.h (ROLL_FIT_MEASURED),
+// because the prior doesn't know which way a positive tab rolls the rocket.
+constexpr bool     ROLL_CTRL_ALLOW_PRIOR      = false;   // bench only: allow building with the unmeasured prior
+constexpr uint32_t ROLL_CTRL_HZ               = 100;     // control updates per second (servo frames are 50 Hz)
+constexpr float    ROLL_CTRL_KP               = 10.0f;   // 1/s: deg/s of roll rate per deg of roll error
+constexpr float    ROLL_CTRL_KI               = 8.0f;    // 1/s^2 (6DOF: stable with the fit 2x off either way)
+constexpr float    ROLL_CTRL_I_MAX_DEG        = 2.0f;    // integral term limit, deg of tab
+constexpr float    ROLL_CTRL_RATE_MAX_DPS     = 200.0f;  // wanted roll rate limit
+constexpr float    ROLL_CTRL_CMD_SLEW_DPS     = 180.0f;  // roll command moves toward its target at most this fast
+constexpr float    ROLL_CTRL_DEF_MAX_DEG      = 10.0f;   // tab angle limit (inside SERVO_LIMIT_DEG)
+constexpr float    ROLL_CTRL_SPEED_FLOOR_MPS  = 15.0f;   // speed used in the 1/V schedule never goes below this
+constexpr float    ROLL_CTRL_QBAR_MIN_PA      = 150.0f;  // below this dynamic pressure (~16 m/s) the tabs are centered
+constexpr uint32_t ROLL_CTRL_START_MS         = 0;       // after launch is detected, before it may start (the qbar check
+                                                         // above already holds it until ~16 m/s, just after rail exit)
+constexpr bool     ROLL_CTRL_IN_BOOST         = true;    // false: start at burnout instead
+constexpr float    ROLL_CTRL_ABORT_DPS        = 450.0f;  // |roll rate| above this (normal: < ~250 with the program) ...
+constexpr float    ROLL_CTRL_ABORT_ERR_DEG    = 60.0f;   // ... or |roll error| above this (normal: < ~25) ...
+constexpr uint32_t ROLL_CTRL_ABORT_HOLD_MS    = 200;     // ... for this long: tabs centered for good (e.g. wrong sign)
+constexpr float    ROLL_CTRL_BENCH_SPEED_MPS  = 40.0f;   // bench mode (NAV_SERIAL_STATE_CMD + _MANUAL): speed assumed, qbar check skipped
+// Roll program: the roll target vs. time since launch. Off = hold 0 the whole flight.
+// Default: hold 0, roll to 90 deg at 2.0 s, back to 0 at 3.5 s (each move takes 0.5 s at 180 deg/s).
+constexpr bool     ROLL_PROGRAM_ENABLE        = false;
+constexpr uint32_t ROLL_PROGRAM_T_MS[]        = {0, 2000, 3500};   // step times after launch, increasing
+constexpr float    ROLL_PROGRAM_DEG[]         = {0.0f, 90.0f, 0.0f};   // roll target from each step time on
 
 // Transonic barometer lockout: the static-pressure port reads wrong near Mach 1 (shock waves), so
 // the barometer is not fed to the EKF while the EKF's Mach number is in this range.
@@ -310,3 +476,9 @@ constexpr int BOOT_CORE   = 1;   // not core 0: the sensor loop keeps core 0 100
 constexpr uint32_t    NAV_STACK_WORDS = 4096;
 constexpr UBaseType_t NAV_PRIORITY    = 5;
 constexpr int NAV_CORE = 0;
+
+// Telemetry: sleeps between packets (polls the radio every 1 ms), so a high priority costs little
+// and starts each packet as soon as the previous one is out
+constexpr uint32_t    TELEMETRY_STACK_WORDS = 1024;
+constexpr UBaseType_t TELEMETRY_PRIORITY    = 5;
+constexpr int TELEMETRY_CORE = 1;

@@ -98,6 +98,7 @@ bool NavEKF::begin(float padPressureMbar, const Vec3& accelBody, const Vec3& mag
     inFlight_ = false;
     stale_ = 0;
     magDisturbed_ = 0;
+    magFused_ = baroFused_ = false;
     baroNisSum_ = magNisSum_ = 0.0f;
     baroNisN_ = magNisN_ = 0;
 
@@ -229,6 +230,15 @@ void NavEKF::CovModel::processNoise(const Vec<N>&, float T, Mat<N, N>& Q) const 
 // ============================================================================
 // Updates
 // ============================================================================
+template <int M>
+ekf::UpdateResult NavEKF::fuse(const Vec<M>& y, const Mat<M, N>& H, const Mat<M, M>& R, float gate, const bool* mask) {
+    if (!mask && !freezeBiases_) return ekf_.update<M>(y, H, R, gate);
+    bool m[N];
+    for (int i = 0; i < N; i++) m[i] = mask ? mask[i] : true;
+    if (freezeBiases_)
+        for (int i = BAX; i < BAX + 6; i++) m[i] = false;   // accel and gyro bias (BAX..BGZ)
+    return ekf_.updateMasked<M>(y, H, R, m, gate);
+}
 bool NavEKF::sync(uint64_t tUs, float& lagS) {
     lagS = 0.0f;
     if (tUs >= tUs_) {
@@ -274,8 +284,14 @@ float NavEKF::altitudeAt(float mbar) const {
 }
 
 ekf::UpdateResult NavEKF::baroPressure(uint64_t tUs, float mbar) {
+    if (!isfinite(mbar)) return {ekf::UpdateStatus::Stale, NAN};
+    if (baroFused_ && cfg_.baroFusePeriodS > 0.0f && tUs >= lastBaroFuseUs_ &&
+        tUs - lastBaroFuseUs_ < (uint64_t)(cfg_.baroFusePeriodS * 1e6f))
+        return {ekf::UpdateStatus::Skipped, NAN};   // rate limit (see Config::baroFusePeriodS)
+    baroFused_ = true;
+    lastBaroFuseUs_ = tUs;
     float lag;
-    if (!isfinite(mbar) || !sync(tUs, lag)) return {ekf::UpdateStatus::Stale, NAN};
+    if (!sync(tUs, lag)) return {ekf::UpdateStatus::Stale, NAN};
     const float h = altitude() - verticalSpeed() * lag;   // altitude when the sample was taken
     float base = 1.0f - LAPSE * h / cfg_.padTemperatureK;
     if (base < 0.05f) base = 0.05f;
@@ -295,9 +311,13 @@ ekf::UpdateResult NavEKF::baroPressure(uint64_t tUs, float mbar) {
         y[0] = mbar - predicted;
         Mat<1, 1> R;
         R(0, 0) = sigma * sigma;
-        r = ekf_.updateMasked<1>(y, H, R, MASK, cfg_.baroGate);
+        r = fuse<1>(y, H, R, cfg_.baroGate, MASK);
     } else {
-        r = ekf_.update1(mbar - predicted, H, sigma * sigma, cfg_.baroGate);
+        Vec<1> y;
+        y[0] = mbar - predicted;
+        Mat<1, 1> R;
+        R(0, 0) = sigma * sigma;
+        r = fuse<1>(y, H, R, cfg_.baroGate);
     }
     accumulateNis(r, baroNisSum_, baroNisN_);
     return r;
@@ -305,6 +325,11 @@ ekf::UpdateResult NavEKF::baroPressure(uint64_t tUs, float mbar) {
 
 ekf::UpdateResult NavEKF::magnetometer(uint64_t tUs, const Vec3& field) {
     if (!magEnabled_ || !finite3(field)) return {ekf::UpdateStatus::Stale, NAN};
+    if (magFused_ && cfg_.magFusePeriodS > 0.0f && tUs >= lastMagFuseUs_ &&
+        tUs - lastMagFuseUs_ < (uint64_t)(cfg_.magFusePeriodS * 1e6f))
+        return {ekf::UpdateStatus::Skipped, NAN};   // rate limit (see Config::magFusePeriodS)
+    magFused_ = true;
+    lastMagFuseUs_ = tUs;
     // Disturbed field (motor, pyro wiring, ...): wrong strength. With soft gates the reading is
     // trusted less the further off it is (noise x deviation / tolerance); without, it is rejected.
     const float strength = ekf::norm(field);
@@ -318,8 +343,11 @@ ekf::UpdateResult NavEKF::magnetometer(uint64_t tUs, const Vec3& field) {
     }
     float lag;
     if (!sync(tUs, lag)) return {ekf::UpdateStatus::Stale, NAN};
-    if (!inFlight_) return padHeading(field, noiseScale);
+    if (!inFlight_ || cfg_.magFlightHeadingOnly) return padHeading(field, noiseScale, !inFlight_);
 
+    // Full 3D direction (magFlightHeadingOnly off): every state may change except the gyro bias
+    static constexpr bool NO_GYRO_BIAS[N] = {true, true, true, true, true, true, true, true, true,
+                                             true, true, true, false, false, false};
     // Predicted direction in the body frame: m = R^T m_ref. With q_true = q exp(dtheta):
     // m_true = (I - [dtheta]x) m = m + [m]x dtheta  ->  H = [m]x on the attitude error.
     // For a late sample the body was rotated back by w*lag: m_then = m + (w*lag) x m.
@@ -332,12 +360,17 @@ ekf::UpdateResult NavEKF::magnetometer(uint64_t tUs, const Vec3& field) {
     const float r2 = sigma * sigma;
     const float rd[3] = {r2, r2, r2};
 
-    ekf::UpdateResult r = ekf_.update<3>(y, H, Mat3::diagonal(rd), cfg_.magGate);
-    accumulateNis(r, magNisSum_, magNisN_);
+    ekf::UpdateResult r = fuse<3>(y, H, Mat3::diagonal(rd), cfg_.magGate, NO_GYRO_BIAS);
+    accumulateNis(r, magNisSum_, magNisN_);   // also folds the correction into the state
     return r;
 }
 
 ekf::UpdateResult NavEKF::stationary(uint64_t tUs) {
+    return stationary(tUs, cfg_.zeroVelocityStd, cfg_.zeroRateStd);
+}
+
+ekf::UpdateResult NavEKF::stationary(uint64_t tUs, float velStd, float rateStd, bool velocityAndGyroBiasOnly) {
+    if (!(velStd > 0.0f) || !(rateStd > 0.0f)) return {ekf::UpdateStatus::Skipped, NAN};
     float lag;
     if (!sync(tUs, lag)) return {ekf::UpdateStatus::Stale, NAN};
     // 6-D measurement: velocity = 0, and mean gyro since the last call = gyro bias (rate = 0)
@@ -350,25 +383,38 @@ ekf::UpdateResult NavEKF::stationary(uint64_t tUs) {
         H(i, VN + i) = 1.0f;
         H(3 + i, BGX + i) = 1.0f;
     }
-    const float zv = cfg_.zeroVelocityStd * cfg_.zeroVelocityStd, zr = cfg_.zeroRateStd * cfg_.zeroRateStd;
+    const float zv = velStd * velStd, zr = rateStd * rateStd;
     const float rd[6] = {zv, zv, zv, zr, zr, zr};
     gyroSum_ = Vec3::zeros();
     gyroCount_ = 0;
 
-    ekf::UpdateResult r = ekf_.update<6>(y, H, Mat<6, 6>::diagonal(rd));
+    ekf::UpdateResult r;
+    if (velocityAndGyroBiasOnly) {
+        // Not the accel bias: on still ground a tilt error and a horizontal accel bias look the
+        // same, so letting this correct the accel bias would lock in the tilt error that leveling
+        // (gravityDirection) is trying to remove
+        static constexpr bool MASK[N] = {false, false, false, true,  true,  true,  false, false, false,
+                                         false, false, false, true,  true,  true};   // velocity, gyro bias
+        r = fuse<6>(y, H, Mat<6, 6>::diagonal(rd), ekf::GATE_OFF, MASK);
+    } else {
+        r = fuse<6>(y, H, Mat<6, 6>::diagonal(rd), ekf::GATE_OFF);
+    }
     if (r.accepted()) injectError();
     return r;
 }
 
 /*
- * Heading-only magnetometer update (on the pad). Project the measured field into the world frame
- * with the current attitude and compare its azimuth with the reference's. With the world-frame
- * attitude error phi = R dtheta (true = Exp(phi) * estimate), the projected field is rotated by
- * -phi, so  azimuth(measured) - azimuth(reference) = -phi_z = -R.row(2) . dtheta.
+ * Heading-only magnetometer update (on the pad, and in flight with magFlightHeadingOnly). Project
+ * the measured field into the world frame with the current attitude and compare its azimuth with
+ * the reference's. With the world-frame attitude error phi = R dtheta (true = Exp(phi) * estimate),
+ * the projected field is rotated by -phi, so  azimuth(measured) - azimuth(reference) = -phi_z =
+ * -R.row(2) . dtheta. Only the attitude may change: never the gyro bias (or anything else).
  */
-ekf::UpdateResult NavEKF::padHeading(const Vec3& field, float noiseScale) {
-    magAvg_ = magCount_ == 0 ? field : magAvg_ + (field - magAvg_) * 0.02f;   // ~50-sample average
-    magCount_++;
+ekf::UpdateResult NavEKF::padHeading(const Vec3& field, float noiseScale, bool onPad) {
+    if (onPad) {   // average for re-anchoring the field reference at the end of alignment
+        magAvg_ = magCount_ == 0 ? field : magAvg_ + (field - magAvg_) * 0.02f;   // ~50-sample average
+        magCount_++;
+    }
 
     const Mat3 R = q_.toMatrix();
     const Vec3 mw = R * ekf::normalized(field);
@@ -383,7 +429,13 @@ ekf::UpdateResult NavEKF::padHeading(const Vec3& field, float noiseScale) {
     for (int j = 0; j < 3; j++) H(0, TX + j) = -R(2, j);
     const float sigma = cfg_.magNoise * noiseScale / hRef;   // direction noise -> azimuth noise
 
-    ekf::UpdateResult r = ekf_.update1(y, H, sigma * sigma, ekf::GATE_1DOF_999);
+    static constexpr bool ATTITUDE_ONLY[N] = {false, false, false, false, false, false, true,  true,  true,
+                                              false, false, false, false, false, false};
+    Vec<1> yv;
+    yv[0] = y;
+    Mat<1, 1> R1;
+    R1(0, 0) = sigma * sigma;
+    ekf::UpdateResult r = fuse<1>(yv, H, R1, ekf::GATE_1DOF_999, ATTITUDE_ONLY);
     if (r.accepted()) injectError();
     return r;
 }
@@ -399,7 +451,7 @@ ekf::UpdateResult NavEKF::horizontalPosition(uint64_t tUs, float north, float ea
     H(1, PE) = 1.0f;
     const float r2 = stdM * stdM;
     const float rd[2] = {r2, r2};
-    ekf::UpdateResult r = ekf_.update<2>(y, H, Mat<2, 2>::diagonal(rd));
+    ekf::UpdateResult r = fuse<2>(y, H, Mat<2, 2>::diagonal(rd), ekf::GATE_OFF);
     if (r.accepted()) injectError();
     return r;
 }
@@ -426,7 +478,7 @@ ekf::UpdateResult NavEKF::noseDirection(uint64_t tUs, float pitchDeg, float yawD
         for (int j = 0; j < 3; j++) H(i, TX + j) = HR(i, j);
     const float s = stdDeg * DEG2RAD;   // small angles: a unit-vector component ~ an angle in rad
     const float rd[2] = {s * s, s * s};
-    ekf::UpdateResult r = ekf_.update<2>(innov, H, Mat<2, 2>::diagonal(rd));
+    ekf::UpdateResult r = fuse<2>(innov, H, Mat<2, 2>::diagonal(rd), ekf::GATE_OFF);
     if (r.accepted()) injectError();
     return r;
 }
@@ -436,10 +488,11 @@ ekf::UpdateResult NavEKF::noseDirection(uint64_t tUs, float pitchDeg, float yawD
  * body frame: u = R^T (0, 0, -1). With q_true = q exp(dtheta): u_true = u + [u]x dtheta, so
  * H = [u]x on the attitude error (rotation about the vertical is unobservable, as it should be).
  */
-ekf::UpdateResult NavEKF::gravityDirection(uint64_t tUs, const Vec3& accelBody, float stdDeg) {
+ekf::UpdateResult NavEKF::gravityDirection(uint64_t tUs, const Vec3& accelBody, float stdDeg, bool attitudeOnly,
+                                           bool rawAccel) {
     float lag;
     if (!finite3(accelBody) || !(stdDeg > 0.0f) || !sync(tUs, lag)) return {ekf::UpdateStatus::Stale, NAN};
-    const Vec3 f = accelBody - ba_;
+    const Vec3 f = rawAccel ? accelBody : accelBody - ba_;
     if (ekf::norm(f) < 0.5f * G) return {ekf::UpdateStatus::Skipped, NAN};   // not a gravity reading
     const Vec3 predicted = q_.toMatrix().T() * ekf::vec3(0.0f, 0.0f, -1.0f);
     const Vec3 y = ekf::normalized(f) - predicted;
@@ -447,7 +500,14 @@ ekf::UpdateResult NavEKF::gravityDirection(uint64_t tUs, const Vec3& accelBody, 
     setBlock(H, 0, TX, ekf::skew(predicted));
     const float s = stdDeg * DEG2RAD;
     const float rd[3] = {s * s, s * s, s * s};
-    ekf::UpdateResult r = ekf_.update<3>(y, H, Mat3::diagonal(rd), ekf::GATE_3DOF_999);
+    ekf::UpdateResult r;
+    if (attitudeOnly) {
+        static constexpr bool MASK[N] = {false, false, false, false, false, false, true,  true,  true,
+                                         false, false, false, false, false, false};   // attitude only
+        r = fuse<3>(y, H, Mat3::diagonal(rd), ekf::GATE_3DOF_999, MASK);
+    } else {
+        r = fuse<3>(y, H, Mat3::diagonal(rd), ekf::GATE_3DOF_999);
+    }
     if (r.accepted()) injectError();
     return r;
 }
@@ -464,7 +524,7 @@ ekf::UpdateResult NavEKF::horizontalVelocity(uint64_t tUs, float vn, float ve, f
     H(1, VE) = 1.0f;
     const float r2 = stdMps * stdMps;
     const float rd[2] = {r2, r2};
-    ekf::UpdateResult r = ekf_.update<2>(y, H, Mat<2, 2>::diagonal(rd));   // a weak prior: never gated
+    ekf::UpdateResult r = fuse<2>(y, H, Mat<2, 2>::diagonal(rd), ekf::GATE_OFF);   // a weak prior: never gated
     if (r.accepted()) injectError();
     return r;
 }
@@ -481,7 +541,7 @@ ekf::UpdateResult NavEKF::position(uint64_t tUs, float north, float east, float 
     setDiag3(H, 0, PN, 1.0f);
     const float r2 = stdM * stdM;
     const float rd[3] = {r2, r2, r2};
-    ekf::UpdateResult r = ekf_.update<3>(y, H, Mat3::diagonal(rd), ekf::GATE_3DOF_999);
+    ekf::UpdateResult r = fuse<3>(y, H, Mat3::diagonal(rd), ekf::GATE_3DOF_999);
     if (r.accepted()) injectError();
     return r;
 }

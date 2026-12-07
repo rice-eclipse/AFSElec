@@ -9,4 +9,5 @@ volatile bool       g_sensorsDone = false;
 char                g_logName[48];
 
 rtos::Queue<NavRow>* g_navRows = nullptr;
+rtos::Queue<NavCalRecord>* g_navCal = nullptr;
 volatile bool        g_navFailed = false;

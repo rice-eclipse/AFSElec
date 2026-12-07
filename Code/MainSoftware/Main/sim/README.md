@@ -3,7 +3,7 @@
 Runs a flight's `nav_*.csv` back through the flight software with different settings and writes a
 new CSV with the same columns as the board's log.
 
-**Window:** double-click `sim/sim_gui.pyw`. Pick the CSV and press Run. It has buttons to edit the
+**Window:** double-click `sim/Run Sim.bat` (or `sim/sim_gui.pyw`). Pick the CSV and press Run. It has buttons to edit the
 settings files, open the result, show the result in Explorer, and open the result in the repo's CSV
 Viewer (`AFSElec/CSV Viewer`). The CSV Viewer can open the original flight alongside, to compare.
 
@@ -26,9 +26,14 @@ the C++ workload.
 | `sim/config.h` | A copy of the firmware's `config.h`. Edit it freely: state machine thresholds, pad hold, high-g, roll test, log rates, Mach lockout, servo centers. The firmware's own `config.h` is never touched. |
 | `sim/sim_settings.h` | Sim-only options (step size, pad temperature, synthetic magnetometer) and `simEkfConfig()` for EKF tuning (`NavEKF::Config`). |
 
-The simulator compiles the firmware's own `NavEKF.cpp`, `flight_state.cpp` and `roll_test.cpp`,
-so it behaves exactly like the board. `sim.cpp` copies the nav loop from `navTask()` in `src/loop.cpp`.
-If you change that loop, make the same change in `sim.cpp`.
+The simulator compiles the firmware's own `NavEKF.cpp`, `flight_state.cpp`, `roll_test.cpp` and
+`roll_control.cpp` (with the firmware's `roll_params.h`), so it behaves exactly like the board.
+`sim.cpp` copies the nav loop from `navTask()` in `src/loop.cpp`. If you change that loop, make the
+same change in `sim.cpp`.
+
+A replay can't show the effect of the tabs: the logged roll doesn't respond to them. To fly the roll
+test or roll control against a rocket that does respond, use the 6DOF sim in
+`AFS_Matlab/FinTabSim` (`afs_sim_roll_flight`, `afs_roll_pipeline_check`).
 
 ## Inputs taken from the flight log
 
@@ -50,7 +55,7 @@ These come from what the board logs:
   changes are kept exactly, but short peaks are smoothed.
   - Launch detection can come up to one pad row (100 ms) later than on the board.
   - Making the pad thresholds stricter than the board's has no effect inside a row.
-- **No magnetometer:** it isn't logged, so heading starts at 0. This affects `yaw_deg`,
+- **Magnetometer:** logs from December 2026 on have `mag_x_G`..`mag_z_G`, and the sim feeds them to the EKF. Older logs have no magnetometer, so heading starts at 0. This affects `yaw_deg`,
   `pitch_deg`, `tilt_az_deg`, `north_m` and `east_m`. It does not affect tilt, altitude, speed or
   the flight states.
   - `SIM_MAG_FROM_LOGGED_ATTITUDE` makes the heading follow the board's estimate instead.

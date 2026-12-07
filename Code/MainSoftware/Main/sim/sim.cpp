@@ -26,9 +26,13 @@
 #include "sim_settings.h"
 #include "flight_state.h"
 #include "roll_test.h"
+#include "roll_control.h"
+#include "pad_indicator.h"
 #include "NavEKF.h"
 
 using ekf::Vec3;
+
+static_assert(!(ROLL_TEST_ENABLE && ROLL_CTRL_ENABLE), "ROLL_TEST_ENABLE and ROLL_CTRL_ENABLE both drive the fin tabs: turn one off");
 
 enum class NavPhase : uint8_t { Aligning = 1, Navigating = 2 };   // as in shared.h
 
@@ -43,9 +47,14 @@ struct InRow {
     float pressure = NAN;                  // mbar
     float highGMag = 0.0f;                 // KX134 |accel|, g (0 = high-g takeover was off on the board)
     float q[4] = {NAN, NAN, NAN, NAN};     // logged attitude (only for SIM_MAG_FROM_LOGGED_ATTITUDE)
+    float mag[3] = {NAN, NAN, NAN};        // logged magnetometer, IMU axes, gauss (logs from Dec 2026 on)
     float mach = NAN, speed = NAN, alt = NAN;   // only to recover the pad temperature
     int state = -1, rollTest = -1;         // the board's own results, for comparison
+    // Temperatures and power: not simulated, copied to the output as they were logged
+    float aux[6] = {NAN, NAN, NAN, NAN, NAN, NAN};   // imu_temp_c, baro_temp_c, board_temp_c, bus_v, current_ma, power_mw
 };
+static const char* const AUX_COLS[6] = {"imu_temp_c", "baro_temp_c", "board_temp_c", "bus_v", "current_ma", "power_mw"};
+static const int AUX_DECIMALS[6] = {2, 2, 3, 3, 1, 1};
 
 static std::vector<std::string> splitCsv(const std::string& line)
 {
@@ -79,12 +88,14 @@ static bool readFlight(const char* path, std::vector<InRow>& rows)
     std::string line;
     std::vector<std::string> header;
     int col[64];
+    int auxCol[6];
     const char* names[] = {"t_us", "p_dps", "q_dps", "r_dps", "ax_mps2", "ay_mps2", "az_mps2",
                            "bg_x_dps", "bg_y_dps", "bg_z_dps", "ba_x_mps2", "ba_y_mps2", "ba_z_mps2",
                            "pressure_mbar", "high_g_accel_g", "qw", "qx", "qy", "qz",
-                           "mach", "speed_mps", "alt_m", "flight_state", "roll_test"};
+                           "mach", "speed_mps", "alt_m", "flight_state", "roll_test",
+                           "mag_x_G", "mag_y_G", "mag_z_G"};
     enum { T, P, Q, R, AX, AY, AZ, BGX, BGY, BGZ, BAX, BAY, BAZ, PRES, HG, QW, QX, QY, QZ, MACH, SPD, ALT,
-           STATE, ROLL, NCOL };
+           STATE, ROLL, MX, MY, MZ, NCOL };
     const bool required[NCOL] = {true, true, true, true, true, true, true, false, false, false, false, false,
                                  false, true};
 
@@ -107,6 +118,11 @@ static bool readFlight(const char* path, std::vector<InRow>& rows)
                     fclose(fp);
                     return false;
                 }
+            }
+            for (int a = 0; a < 6; a++) {   // optional (logs from before they were added don't have them)
+                auxCol[a] = -1;
+                for (size_t h = 0; h < header.size(); h++)
+                    if (header[h] == AUX_COLS[a]) auxCol[a] = (int)h;
             }
             haveHeader = true;
             continue;
@@ -131,10 +147,12 @@ static bool readFlight(const char* path, std::vector<InRow>& rows)
         const float hg = field(f, col[HG]);
         r.highGMag = std::isfinite(hg) ? hg : 0.0f;
         r.q[0] = field(f, col[QW]); r.q[1] = field(f, col[QX]); r.q[2] = field(f, col[QY]); r.q[3] = field(f, col[QZ]);
+        r.mag[0] = field(f, col[MX]); r.mag[1] = field(f, col[MY]); r.mag[2] = field(f, col[MZ]);
         r.mach = field(f, col[MACH]); r.speed = field(f, col[SPD]); r.alt = field(f, col[ALT]);
         const float st = field(f, col[STATE]), rt = field(f, col[ROLL]);
         r.state = std::isfinite(st) ? (int)st : -1;
         r.rollTest = std::isfinite(rt) ? (int)rt : -1;
+        for (int a = 0; a < 6; a++) r.aux[a] = field(f, auxCol[a]);
 
         if (!rows.empty() && r.t <= rows.back().t) { bad++; continue; }   // time must go forward
         rows.push_back(r);
@@ -210,13 +228,15 @@ static void endRow() { fputc('\n', out); firstField = true; }
 static void writeHeader()
 {
     fputs("t_us,seq,phase,in_flight,flight_state,mach,baro_locked,high_g,high_g_accel_g,"
-          "p_dps,q_dps,r_dps,roll_rate_dps,ax_mps2,ay_mps2,az_mps2,"
+          "p_dps,q_dps,r_dps,roll_rate_dps,ax_mps2,ay_mps2,az_mps2,mag_x_G,mag_y_G,mag_z_G,"
           "speed_mps,pressure_mbar,qbar_pa,tab_deg,tab_us,roll_test,doublet,"
+          "roll_ctrl,roll_angle_deg,roll_cmd_deg,"
           "qw,qx,qy,qz,roll_deg,pitch_deg,yaw_deg,tilt_deg,tilt_az_deg,"
           "north_m,east_m,alt_m,vn_mps,ve_mps,vd_mps,baro_alt_m,"
           "tilt_std_deg,heading_std_deg,alt_std_m,horiz_std_m,"
           "ba_x_mps2,ba_y_mps2,ba_z_mps2,bg_x_dps,bg_y_dps,bg_z_dps,"
-          "ekf_load_pct,ekf_max_us,imu_n,baro_n,mag_n,dropped\n", out);
+          "ekf_load_pct,ekf_max_us,imu_n,baro_n,mag_n,dropped,"
+          "imu_temp_c,baro_temp_c,board_temp_c,bus_v,current_ma,power_mw\n", out);
 }
 
 // ============================================================================
@@ -225,9 +245,12 @@ static void writeHeader()
 static NavEKF nav;
 static FlightStateMachine flight;
 static RollTest rollTest;
+static RollControl rollCtrl;
 static float navLastPressure = NAN, navPadTempK = 288.15f, navMach = 0.0f;
 static bool navBaroLocked = false, navImuNew = false;
 static Vec3 navAccel = Vec3::zeros(), navGyro = Vec3::zeros();
+static bool navMagNew = false;
+static Vec3 navMag = ekf::vec3(NAN, NAN, NAN);   // latest magnetometer reading fed to the EKF
 static bool navHighGOk = false, navUsingHighG = false;
 static float navHighGMag = 0.0f;
 static Vec3 navRateSum = Vec3::zeros(), navAccSum = Vec3::zeros();
@@ -248,8 +271,8 @@ static void navFeed(uint64_t now, const InRow& r, bool rowEnd)
         // high_g column and nothing else.
         if (navHighGOk) {
             navHighGMag = r.highGMag;
-            if (!navUsingHighG && navHighGMag > HIGHG_SWITCH_G) navUsingHighG = true;
-            else if (navUsingHighG && navHighGMag < HIGHG_RETURN_G) navUsingHighG = false;
+            const float w = (navHighGMag - HIGHG_RETURN_G) / (HIGHG_SWITCH_G - HIGHG_RETURN_G);
+            navUsingHighG = w >= 0.5f;   // as loop.cpp: the KX134 is more than half of the blend
         } else {
             navUsingHighG = false;
         }
@@ -259,10 +282,24 @@ static void navFeed(uint64_t now, const InRow& r, bool rowEnd)
         navGyro = r.gyro;
         navImuNew = true;
     }
+    // Magnetometer: the logged reading when the log has one (fed whenever it changes), otherwise
+    // the synthetic one from the logged attitude if SIM_MAG_FROM_LOGGED_ATTITUDE
+    navMagNew = false;
     Vec3 m;
-    if (SIM_MAG_FROM_LOGGED_ATTITUDE && rowEnd && magFromAttitude(r.q, m)) {
+    const bool logged = std::isfinite(r.mag[0]) && std::isfinite(r.mag[1]) && std::isfinite(r.mag[2]);
+    if (rowEnd && logged) {
+        m = ekf::vec3(r.mag[0], r.mag[1], r.mag[2]);
+        if (!(m[0] == navMag[0] && m[1] == navMag[1] && m[2] == navMag[2])) {
+            nav.magnetometer(now, m);
+            counts.mag++;
+            navMag = m;
+            navMagNew = true;
+        }
+    } else if (SIM_MAG_FROM_LOGGED_ATTITUDE && rowEnd && magFromAttitude(r.q, m)) {
         nav.magnetometer(now, m);
         counts.mag++;
+        navMag = m;
+        navMagNew = true;
     }
     if (rowEnd && std::isfinite(r.pressure) && r.pressure != navLastPressure) {   // a new barometer sample
         navLastPressure = r.pressure;
@@ -273,12 +310,21 @@ static void navFeed(uint64_t now, const InRow& r, bool rowEnd)
     }
 }
 
+static const InRow* s_curRow = nullptr;   // input row being replayed (its temperatures/power are copied)
+
+/** Dynamic pressure, Pa (navQbar() in loop.cpp). */
+static float navQbar()
+{
+    const float tK = navPadTempK - 0.0065f * (nav.altitude() > 0.0f ? nav.altitude() : 0.0f);
+    const float rho = std::isfinite(navLastPressure) ? navLastPressure * 100.0f / (287.05f * tK) : NAN;
+    const float v = nav.speed();
+    return 0.5f * rho * v * v;
+}
+
 static void navPublish(uint64_t tUs, NavPhase phase)
 {
     const float inv = navAvgN ? 1.0f / navAvgN : 0.0f;
     const float speed = nav.speed();
-    float tK = navPadTempK - 0.0065f * (nav.altitude() > 0.0f ? nav.altitude() : 0.0f);
-    const float rho = std::isfinite(navLastPressure) ? navLastPressure * 100.0f / (287.05f * tK) : NAN;
     const ekf::Quat& q = nav.quaternion();
     const NavEKF::RocketAngles ang = nav.rocketAngles();
     const Vec3& v = nav.velocityNED();
@@ -291,9 +337,12 @@ static void navPublish(uint64_t tUs, NavPhase phase)
     putF(navRateSum[0] * inv * NavEKF::RAD2DEG, 2); putF(navRateSum[1] * inv * NavEKF::RAD2DEG, 2);
     putF(navRateSum[2] * inv * NavEKF::RAD2DEG, 2); putF(navRollRateSum * inv, 2);
     putF(navAccSum[0] * inv, 3); putF(navAccSum[1] * inv, 3); putF(navAccSum[2] * inv, 3);
-    putF(speed, 2); putF(navLastPressure, 3); putF(0.5f * rho * speed * speed, 1);
-    putF(rollTest.deflection(), 2); putU(s_pulseUs[ROLL_TEST_SERVOS[0]]);
+    putF(navMag[0], 5); putF(navMag[1], 5); putF(navMag[2], 5);
+    putF(speed, 2); putF(navLastPressure, 3); putF(navQbar(), 1);
+    putF(ROLL_CTRL_ENABLE ? rollCtrl.deflection() : rollTest.deflection(), 2); putU(s_pulseUs[ROLL_TEST_SERVOS[0]]);
     putU((unsigned)rollTest.status()); putU(rollTest.doublet());
+    putU((unsigned)rollCtrl.status());
+    putF(ROLL_CTRL_ENABLE ? rollCtrl.rollDeg() : NAN, 2); putF(ROLL_CTRL_ENABLE ? rollCtrl.rollCmdDeg() : NAN, 2);
     putF(q.w, 6); putF(q.x, 6); putF(q.y, 6); putF(q.z, 6);
     putF(ang.roll, 2); putF(ang.pitch, 2); putF(ang.yaw, 2); putF(nav.tilt(), 2); putF(nav.tiltAzimuth(), 1);
     putF(nav.north(), 3); putF(nav.east(), 3); putF(nav.altitude(), 3);
@@ -304,6 +353,7 @@ static void navPublish(uint64_t tUs, NavPhase phase)
     putF(bg[0] * NavEKF::RAD2DEG, 4); putF(bg[1] * NavEKF::RAD2DEG, 4); putF(bg[2] * NavEKF::RAD2DEG, 4);
     putF(0.0f, 1); putU(0);   // ekf_load_pct, ekf_max_us: board timing, not simulated
     putU(counts.imu); putU(counts.baro); putU(counts.mag); putU(0);   // dropped: none in the sim
+    for (int a = 0; a < 6; a++) putF(s_curRow ? s_curRow->aux[a] : NAN, AUX_DECIMALS[a]);   // as logged
     endRow();
 
     navRateSum = navAccSum = Vec3::zeros();
@@ -379,7 +429,13 @@ int main(int argc, char** argv)
         if (r.imuValid) { accSum = accSum + r.accel; accN++; }
         if (std::isfinite(r.pressure)) { pSum += r.pressure; pN++; navLastPressure = r.pressure; }
         Vec3 m;
-        if (SIM_MAG_FROM_LOGGED_ATTITUDE && magFromAttitude(r.q, m)) { magSum = magSum + m; magN++; }
+        if (std::isfinite(r.mag[0]) && std::isfinite(r.mag[1]) && std::isfinite(r.mag[2])) {
+            magSum = magSum + ekf::vec3(r.mag[0], r.mag[1], r.mag[2]);
+            magN++;
+        } else if (SIM_MAG_FROM_LOGGED_ATTITUDE && magFromAttitude(r.q, m)) {
+            magSum = magSum + m;
+            magN++;
+        }
     }
     if (accN == 0) { fprintf(stderr, "No usable IMU values in the first 5 s of the log\n"); return 1; }
 
@@ -390,6 +446,7 @@ int main(int argc, char** argv)
         cfg.rocketAxis[i] = ROCKET_AXIS[i];
         cfg.rocketRollRefAxis[i] = ROCKET_ROLL_REF_AXIS[i];
     }
+    cfg.magFlightHeadingOnly = MAG_FLIGHT_HEADING_ONLY;
     simEkfConfig(cfg);
     const float padP = pN ? (float)(pSum / pN) : 1013.25f;
     const Vec3 magAvg = magN ? magSum * (1.0f / magN) : Vec3::zeros();
@@ -412,7 +469,8 @@ int main(int argc, char** argv)
     // ---- 2. Align while still, then 3. navigate ----
     servoCenterAll();   // servoInit() in startNavigation()
     const uint64_t start = 0;   // t_us counts from the nav task's start
-    const uint64_t alignEnd = start + (uint64_t)NAV_ALIGN_MS * 1000;
+    uint64_t alignEnd = start + (uint64_t)NAV_ALIGN_MS * 1000;   // pushed back if the board moves
+    bool alignWasStill = true;
     const uint64_t idleLogPeriod = 1'000'000 / NAV_LOG_IDLE_HZ;
     const uint64_t flightLogPeriod = 1'000'000 / NAV_LOG_FLIGHT_HZ;
     const uint64_t stationaryPeriod = 1'000'000 / NAV_STATIONARY_HZ;
@@ -421,15 +479,39 @@ int main(int argc, char** argv)
     NavPhase phase = NavPhase::Aligning;
     float padPressure = padP;
     float maxGyroDps = 0.0f, maxAccelDevG = 0.0f;
+    Vec3 stillGyroRef = Vec3::zeros(), stillAccRef = Vec3::zeros();   // raw-reading stillness (see loop.cpp)
+    bool stillRefInit = false;
+    uint64_t lastImuUs = 0;
     Vec3 levelAccSum = Vec3::zeros();
     uint32_t levelN = 0;
-    uint64_t nextHvel = t0;
+    float levelGyroPeak = 0.0f, levelAccPeak = 0.0f;
+    const float levelDecay = expf(-1.0f / (NAV_STATIONARY_HZ * LEVEL_MOTION_TAU_S));
     bool servosHeld = true;
     const uint64_t servosHeldSinceUs = start;
+    PadIndicator padIndicator;
+    uint32_t padHoldStreak = 0;
+    Vec3 padAccSum = Vec3::zeros();
+    uint32_t padAccN = 0;
+    // Pad re-calibration (see loop.cpp)
+    enum class Recal : uint8_t { Idle, Averaging, Settling, Done };
+    Recal recal = Recal::Idle;
+    uint64_t recalSinceUs = 0;
+    Vec3 recalAccSum = Vec3::zeros(), recalMagSum = Vec3::zeros();
+    double recalPSum = 0.0;
+    uint32_t recalAccN = 0, recalMagN = 0, recalPN = 0;
+    auto calEvent = [&](const char* what, uint64_t t) {   // what the board writes to cal/nav_cal.txt
+        char msg[200];
+        snprintf(msg, sizeof msg, "NAV CAL (%s): gyro bias (%.3f %.3f %.3f) deg/s, accel bias (%.3f %.3f %.3f) m/s2, tilt %.2f deg",
+                 what, nav.gyroBias()[0] * NavEKF::RAD2DEG, nav.gyroBias()[1] * NavEKF::RAD2DEG,
+                 nav.gyroBias()[2] * NavEKF::RAD2DEG, nav.accelBias()[0], nav.accelBias()[1], nav.accelBias()[2], nav.tilt());
+        simEvents.push_back({t, msg});
+    };
     RollTest::Status lastRollStatus = RollTest::Status::Waiting;
+    RollControl::Status lastCtrlStatus = RollControl::Status::Waiting;
 
     for (size_t i = 1; i < rows.size(); i++) {
         const InRow& r = rows[i];
+        s_curRow = &r;
         const uint64_t tPrev = rows[i - 1].t;
         const uint64_t span = r.t - tPrev;
         const uint64_t steps = SIM_STEP_US ? std::max<uint64_t>(1, (span + SIM_STEP_US - 1) / SIM_STEP_US) : 1;
@@ -452,8 +534,27 @@ int main(int argc, char** argv)
                 in.altM = nav.altitude();
                 in.vertSpeed = nav.verticalSpeed();
 
-                if (in.gyroDps > maxGyroDps) maxGyroDps = in.gyroDps;
-                if (fabsf(in.accelG - 1.0f) > maxAccelDevG) maxAccelDevG = fabsf(in.accelG - 1.0f);
+                // Motion from the raw readings only (see loop.cpp)
+                if (!stillRefInit) {
+                    stillGyroRef = navGyro;
+                    stillAccRef = navAccel;
+                    stillRefInit = true;
+                } else {
+                    const float motionDps = ekf::norm(navGyro - stillGyroRef) * NavEKF::RAD2DEG;
+                    const float motionG = ekf::norm(navAccel - stillAccRef) / NavEKF::G;
+                    if (motionDps > maxGyroDps) maxGyroDps = motionDps;
+                    if (motionG > maxAccelDevG) maxAccelDevG = motionG;
+                    float k = (float)(now - lastImuUs) * 1e-6f / STILL_REF_TAU_S;
+                    k = k > 1.0f ? 1.0f : k;
+                    stillGyroRef = stillGyroRef + (navGyro - stillGyroRef) * k;
+                    stillAccRef = stillAccRef + (navAccel - stillAccRef) * k;
+                }
+                lastImuUs = now;
+                if (recal == Recal::Averaging) {
+                    recalAccSum = recalAccSum + navAccel;
+                    recalAccN++;
+                    if (std::isfinite(navLastPressure)) { recalPSum += navLastPressure; recalPN++; }
+                }
 
                 const float rollRateDps = (w[0] * ROCKET_AXIS[0] + w[1] * ROCKET_AXIS[1] + w[2] * ROCKET_AXIS[2]) * NavEKF::RAD2DEG;
                 navRateSum = navRateSum + w;
@@ -462,6 +563,10 @@ int main(int argc, char** argv)
                 navAvgN++;
                 levelAccSum = levelAccSum + navAccel;
                 levelN++;
+                if (flight.state() == FlightState::Launchpad) {   // pad hold tilt (see loop.cpp)
+                    padAccSum = padAccSum + navAccel;
+                    padAccN++;
+                }
 
                 if (phase == NavPhase::Navigating) {
                     if (!(NAV_SERIAL_STATE_CMD && NAV_SERIAL_STATE_MANUAL))
@@ -470,7 +575,15 @@ int main(int argc, char** argv)
 
                     if (ROLL_TEST_ENABLE) {
                         const float before = rollTest.deflection();
-                        const float deg = rollTest.update(now, flight.state(), flight.stateSinceUs(), in.vertSpeed, rollRateDps);
+                        const float deg = rollTest.update(now, flight.state(), flight.stateSinceUs(), in.vertSpeed,
+                                                          nav.speed(), rollRateDps);
+                        if (deg != before)
+                            for (int s : ROLL_TEST_SERVOS) servoWriteDeg(s, deg);
+                    }
+                    // Replay only: the logged roll doesn't respond to these tab commands
+                    if (ROLL_CTRL_ENABLE) {
+                        const float before = rollCtrl.deflection();
+                        const float deg = rollCtrl.update(now, flight.state(), rollRateDps, nav.speed(), navQbar());
                         if (deg != before)
                             for (int s : ROLL_TEST_SERVOS) servoWriteDeg(s, deg);
                     }
@@ -488,11 +601,59 @@ int main(int argc, char** argv)
                                  rollTestStatusName(lastRollStatus), rollTest.doublet(), nav.speed());
                         simEvents.push_back({now, msg});
                     }
+                    if (rollCtrl.status() != lastCtrlStatus) {   // as the board's logger prints them
+                        lastCtrlStatus = rollCtrl.status();
+                        char msg[160];
+                        snprintf(msg, sizeof msg, "ROLL CTRL -> %s (roll %.0f deg, cmd %.0f deg, speed %.1f m/s, qbar %.0f Pa)",
+                                 rollControlStatusName(lastCtrlStatus), rollCtrl.rollDeg(), rollCtrl.rollCmdDeg(),
+                                 nav.speed(), navQbar());
+                        simEvents.push_back({now, msg});
+                    }
+                }
+            }
+            if (navMagNew && recal == Recal::Averaging) { recalMagSum = recalMagSum + navMag; recalMagN++; }
+
+            // Biases frozen in flight (see loop.cpp)
+            {
+                const FlightState fs = flight.state();
+                nav.setFreezeBiases(FREEZE_BIASES_IN_FLIGHT && fs != FlightState::Launchpad && fs != FlightState::Landed);
+            }
+
+            // Ready signals on the fin tabs (see loop.cpp)
+            bool indicating = false;
+            if (SERVO_INDICATE_ENABLE && !padIndicator.done()) {
+                const bool eligible = phase == NavPhase::Navigating && flight.state() == FlightState::Launchpad;
+                bool lock = false;
+                if (eligible) {
+                    const NavEKF::RocketAngles ang = nav.rocketAngles();
+                    lock = fabsf(ang.pitch) < NAV_LOCK_DEG && fabsf(ang.yaw) < NAV_LOCK_DEG;
+                }
+                const bool padHoldOk = PAD_HOLD && padHoldStreak >= NAV_STATIONARY_HZ / 2;
+                const PadIndicator::Stage before = padIndicator.stage();
+                const bool wasRunning = padIndicator.playing();
+                float deg;
+                indicating = padIndicator.update(now, eligible, lock, padHoldOk, recal == Recal::Done, deg);
+                if (indicating) {
+                    const PadIndicator::Stage stage = padIndicator.stage();
+                    if (stage != before)
+                        simEvents.push_back({now, stage == PadIndicator::Stage::LockSignal    ? "PAD SIGNAL: nav lock OK" :
+                                                  stage == PadIndicator::Stage::PadHoldSignal ? "PAD SIGNAL: pad hold ON"
+                                                                                              : "PAD SIGNAL: re-calibration done"});
+                    for (int s : ROLL_TEST_SERVOS) servoWriteDeg(s, deg);
+                    servosHeld = true;
+                } else if (wasRunning) {
+                    if (SERVO_RELEASE_ON_PAD && flight.state() == FlightState::Launchpad) {
+                        servoReleaseAll();
+                        servosHeld = false;
+                    } else {
+                        servoCenterAll();
+                        servosHeld = true;
+                    }
                 }
             }
 
             // Servo power
-            if (SERVO_RELEASE_ON_PAD) {
+            if (SERVO_RELEASE_ON_PAD && !indicating) {
                 const FlightState fs = flight.state();
                 const bool onGround = phase == NavPhase::Aligning || fs == FlightState::Launchpad ||
                                       (SERVO_RELEASE_AFTER_LANDING && fs == FlightState::Landed);
@@ -515,15 +676,69 @@ int main(int argc, char** argv)
                 if (maxGyroDps < PAD_STILL_GYRO_DPS && maxAccelDevG < PAD_STILL_ACCEL_G) {
                     nav.stationary(now);
                     nav.horizontalPosition(now, 0.0f, 0.0f, PAD_HOLD_POS_STD_M);
-                    if (PAD_HOLD_TILT) nav.noseDirection(now, PAD_HOLD_PITCH_DEG, PAD_HOLD_YAW_DEG, PAD_HOLD_TILT_STD_DEG);
+                    if (PAD_HOLD_TILT) {
+                        if (PAD_HOLD_TILT_FROM_GRAVITY) {
+                            if (padAccN > 0) nav.gravityDirection(now, padAccSum * (1.0f / padAccN), PAD_HOLD_TILT_STD_DEG, true, true);
+                        } else {
+                            nav.noseDirection(now, PAD_HOLD_PITCH_DEG, PAD_HOLD_YAW_DEG, PAD_HOLD_TILT_STD_DEG);
+                        }
+                    }
                     if (std::isfinite(navLastPressure)) {
                         padPressure += (navLastPressure - padPressure) * (stationaryDt / PAD_PRESSURE_TAU_S);
                         nav.setPadPressure(padPressure);
                     }
+                    padHoldStreak++;
                 } else {
                     nav.clearStationaryWindow();
+                    padHoldStreak = 0;
                 }
                 maxGyroDps = maxAccelDevG = 0.0f;
+                padAccSum = Vec3::zeros();
+                padAccN = 0;
+            }
+
+            // Pad re-calibration (see loop.cpp)
+            if (PAD_RECAL_ENABLE && phase == NavPhase::Navigating && flight.state() == FlightState::Launchpad) {
+                auto resetWindow = [&]() {
+                    recalSinceUs = now;
+                    recalAccSum = recalMagSum = Vec3::zeros();
+                    recalPSum = 0.0;
+                    recalAccN = recalMagN = recalPN = 0;
+                };
+                switch (recal) {
+                    case Recal::Idle:
+                        if (padIndicator.stage() == PadIndicator::Stage::Recalibrating) {
+                            recal = Recal::Averaging;
+                            resetWindow();
+                            simEvents.push_back({now, "pad re-calibration: averaging (keep still)"});
+                        }
+                        break;
+                    case Recal::Averaging:
+                        if (padHoldStreak == 0) {
+                            resetWindow();
+                        } else if (now - recalSinceUs >= (uint64_t)NAV_ALIGN_AVG_MS * 1000 && recalAccN > 0) {
+                            const Vec3 a = recalAccSum * (1.0f / recalAccN);
+                            const Vec3 m = recalMagN ? recalMagSum * (1.0f / recalMagN) : Vec3::zeros();
+                            const float p = recalPN ? (float)(recalPSum / recalPN) : padPressure;
+                            if (nav.begin(p, a, m, now, cfg)) {
+                                padPressure = p;
+                                padHoldStreak = 0;
+                                recal = Recal::Settling;
+                                simEvents.push_back({now, "pad re-calibration: filter restarted, learning biases"});
+                            } else {
+                                resetWindow();
+                            }
+                        }
+                        break;
+                    case Recal::Settling:
+                        if (padHoldStreak >= (uint32_t)((uint64_t)NAV_ALIGN_MS * NAV_STATIONARY_HZ / 1000)) {
+                            recal = Recal::Done;
+                            calEvent("pad re-calibration", now);
+                        }
+                        break;
+                    case Recal::Done:
+                        break;
+                }
             }
 
             // After apogee: leveling when still, and a weak "horizontal velocity ~ 0"
@@ -532,13 +747,24 @@ int main(int argc, char** argv)
             if (afterApogee && now >= nextStationary) {
                 nextStationary += stationaryPeriod;
                 if (nextStationary < now) nextStationary = now + stationaryPeriod;
-                if (LEVEL_WHEN_STILL && levelN > 0 && maxGyroDps < LEVEL_STILL_GYRO_DPS &&
-                    maxAccelDevG < LEVEL_STILL_ACCEL_G)
-                    nav.gravityDirection(now, levelAccSum * (1.0f / levelN), LEVEL_STD_DEG);
-                if (HVEL_PRIOR && now >= nextHvel) {
-                    nextHvel = now + 1'000'000 / HVEL_PRIOR_HZ;
-                    nav.horizontalVelocity(now, 0.0f, 0.0f, flight.state() == FlightState::Landed
-                                                                ? HVEL_LANDED_STD_MPS : HVEL_DESCENT_STD_MPS);
+                levelGyroPeak = fmaxf(maxGyroDps, levelGyroPeak * levelDecay);   // fading peak: see loop.cpp
+                levelAccPeak = fmaxf(maxAccelDevG, levelAccPeak * levelDecay);
+                if (LEVEL_WHEN_STILL && levelN > 0) {   // graded: see loop.cpp
+                    const float m = fmaxf(levelGyroPeak / LEVEL_STILL_GYRO_DPS, levelAccPeak / LEVEL_STILL_ACCEL_G);
+                    nav.gravityDirection(now, levelAccSum * (1.0f / levelN), LEVEL_STD_DEG * (1.0f + m * m),
+                                         LANDED_HOLD && flight.state() == FlightState::Landed);
+                }
+                const bool landed = flight.state() == FlightState::Landed;
+                if (landed && LANDED_HOLD) {   // landed hold: see loop.cpp
+                    const float m = levelGyroPeak / LEVEL_STILL_GYRO_DPS;
+                    nav.stationary(now, LANDED_HOLD_VEL_STD_MPS,
+                                   LANDED_HOLD_RATE_STD_DPS * NavEKF::DEG2RAD * (1.0f + m * m), true);
+                } else {
+                    nav.clearStationaryWindow();
+                    if (HVEL_PRIOR) {
+                        const float std = landed ? HVEL_LANDED_STD_MPS : HVEL_DESCENT_STD_MPS;
+                        nav.horizontalVelocity(now, 0.0f, 0.0f, std * sqrtf((float)NAV_STATIONARY_HZ / HVEL_PRIOR_HZ));
+                    }
                 }
                 maxGyroDps = maxAccelDevG = 0.0f;
                 levelAccSum = Vec3::zeros();
@@ -553,9 +779,18 @@ int main(int argc, char** argv)
                     phase = NavPhase::Navigating;
                     if (NAV_FLIGHT_MODE_AFTER_ALIGN) nav.setInFlight(true);
                     simEvents.push_back({now, "aligned, navigating"});
+                    calEvent("power-up alignment", now);
                 } else if (now >= nextStationary) {
                     nextStationary += stationaryPeriod;
-                    nav.stationary(now);
+                    const bool still = maxGyroDps < PAD_STILL_GYRO_DPS && maxAccelDevG < PAD_STILL_ACCEL_G;
+                    if (still) {
+                        nav.stationary(now);
+                    } else {   // moved: restart the alignment time (see loop.cpp)
+                        nav.clearStationaryWindow();
+                        alignEnd = now + (uint64_t)NAV_ALIGN_MS * 1000;
+                        if (alignWasStill) simEvents.push_back({now, "alignment restarted: board moved"});
+                    }
+                    alignWasStill = still;
                     maxGyroDps = maxAccelDevG = 0.0f;
                 }
             }

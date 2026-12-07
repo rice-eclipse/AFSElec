@@ -155,8 +155,28 @@ bool CSVWriter::writeHeader(std::initializer_list<const char*> columns) {
 
 bool CSVWriter::writeHeader(const char* const* columns, size_t count) {
     if (hasData_) return true;  // appending to a file that already has its header
-    for (size_t i = 0; i < count; i++) add(columns[i]);
-    bool ok = commitRow();
+    // Written straight to the block buffer, not through row_: a wide header can be longer than row_
+    bool ok = true;
+    for (size_t i = 0; i < count; i++) {
+        if (i) ok &= put(&delim_, 1);
+        const char* text = columns[i] ? columns[i] : "";
+        bool quote = false;
+        for (const char* p = text; *p; p++) {
+            if (*p == delim_ || *p == '"' || *p == '\n' || *p == '\r') {
+                quote = true;
+                break;
+            }
+        }
+        if (!quote) {
+            ok &= put(text, strlen(text));
+            continue;
+        }
+        ok &= put("\"", 1);
+        for (const char* p = text; *p; p++) ok &= (*p == '"') ? put("\"\"", 2) : put(p, 1);
+        ok &= put("\"", 1);
+    }
+    ok &= put("\n", 1);
+    if (!ok) errors_++;
     hasData_ = true;
     return ok;
 }

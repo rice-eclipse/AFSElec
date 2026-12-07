@@ -381,7 +381,7 @@ private:
     SDFile file_;
     char buf_[SD_CSV_BUFFER_SIZE];
     size_t len_ = 0;          // committed bytes in buf_
-    char row_[512];           // row being built
+    char row_[1024];          // row being built (a longer row is dropped and counted in errors)
     size_t rowLen_ = 0;
     bool rowOverflow_ = false;
     bool firstField_ = true;

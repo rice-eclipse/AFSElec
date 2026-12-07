@@ -10,6 +10,7 @@
 #include "TMP117.h"
 #include "INA219.h"
 #include "SDCard.h"
+#include "RFM95W.h"
 
 extern ICM45686  imu;    // 6-DoF IMU          (sensor SPI)
 extern KX134     acc;    // ±64 g accelerometer (sensor SPI)
@@ -18,6 +19,7 @@ extern MS5611    baro;   // barometer          (sensor SPI)
 extern TMP117    temp;   // temperature        (onboard I2C)
 extern INA219    pwr;    // current / power    (onboard I2C)
 extern SDCard    sd;     // microSD card       (SD SPI)
+extern RFM95W    radio;  // LoRa radio         (own PIO SPI on GPIO 0-3, only used if RADIO_ENABLED)
 
 extern CSVWriter logFile;   // the CSV log on the SD card
 

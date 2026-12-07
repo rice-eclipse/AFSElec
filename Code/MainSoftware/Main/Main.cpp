@@ -7,6 +7,8 @@
  *   3. runs the sensor task (core 0) and logger task (core 1) for RECORD_DURATION_MS,
  *   4. prints the measured sensor and logging rates,
  *      (the green LED turns on if every enabled test passed and every sensor started),
+ *      then (RUN_SPEED_TEST_NAV) repeats 3-4 with the navigation calculations also running on core 0,
+
  *   5. sweeps servos PWM1-PWM8 +-SERVO_SWEEP_DEG around their centers for SERVO_SWEEP_MS,
  *   6. runs the serial servo tuning console until "Done." is sent,
  *   7. then navigates forever: the NavEKF runs on core 0 at full sensor speed (keep the board
@@ -20,9 +22,10 @@
  *   src/servo.h/.cpp    servo PWM outputs and the startup sweep task
  *   src/servo_tune.h/.cpp  serial console to set each servo's pulse width by hand
  *   src/serial_in.h/.cpp   serial (UART0) input, read a line at a time
- *   src/leds.h/.cpp     indicator LEDs on GPIO 0-3
+ *   src/leds.h/.cpp     indicator LEDs on GPIO 0-3 (not driven while the RFM95W radio is enabled)
  *   src/flight_state.h/.cpp  flight state machine (LAUNCHPAD ... LANDED)
  *   src/roll_test.h/.cpp     in-flight roll test (fin tab doublets during coast)
+ *   src/telemetry.h/.cpp   RFM95W radio downlink of the EKF state during navigation
  *   src/loop.h/.cpp     speed test (sensor/logger tasks, report) and navigation (nav task, logger)
  *   sim/                replays a flight's nav CSV on the PC with different settings
  */
@@ -38,6 +41,8 @@
 #include "servo.h"
 #include "servo_tune.h"
 #include "leds.h"
+#include "telemetry.h"
+#include "mag_cal.h"
 #include "EKF_test.h"
 
 static void bootTask(void*)
@@ -53,23 +58,38 @@ static void bootTask(void*)
     // 2. Set every sensor to its fastest rate (needed by navigation too)
     g_status = startSensorsMaxRate();
     const SensorStatus& st = g_status;
-    bootOk &= st.imu && st.acc && st.mag && st.baro && st.temp && st.pwr;
+    bootOk &= st.imu && st.acc && st.mag && st.baro && st.temp && st.pwr && (!RADIO_ENABLED || st.radio);
 
     // Green LED = every enabled test passed and every sensor started
     ledSet(LED_GREEN, bootOk);
     printf("Boot checks: %s\n", bootOk ? "all passed (green LED on)" : "FAILED (green LED off)");
 
-    if constexpr (RUN_SPEED_TEST) {
-        // 3. Speed test: sensors on core 0, SD logging on core 1, until both are done
-        g_stats.fileOk = openLogFile(g_logName, sizeof g_logName);
-        if (g_stats.fileOk) printf("Starting write: %s\n", g_logName);
-        rtos::spawn(loggerTask, "logger",  LOGGER_STACK_WORDS, LOGGER_PRIORITY, nullptr, LOGGER_CORE);
-        rtos::spawn(sensorTask, "sensors", SENSOR_STACK_WORDS, SENSOR_PRIORITY, nullptr, SENSOR_CORE);
-        g_events.wait(EVT_SENSOR_DONE | EVT_LOGGER_DONE, /*all*/ true);
-
-        // 4. Report
-        printRunReport();
+    // 2b. Magnetometer hard/soft-iron calibration (turn the assembled rocket when the tabs flap)
+    if constexpr (RUN_MAG_CAL) {
+        if (st.mag) magCalRun();
+        else printf("Magnetometer calibration skipped: magnetometer not available\n");
     }
+
+    // 3. Speed test: sensors on core 0, SD logging on core 1, until both are done, then the report.
+    //    withNav: core 0 also does the navigation calculations (3b, RUN_SPEED_TEST_NAV)
+    static RunStats firstRun;   // the run without navigation, for the comparison
+    auto speedTest = [](bool withNav) {
+        g_stats = RunStats{};
+        g_sensorsDone = false;
+        g_events.clear(EVT_SENSOR_DONE | EVT_LOGGER_DONE);
+        g_stats.fileOk = openLogFile(g_logName, sizeof g_logName);
+        if (withNav) printf("\nSpeed test with the navigation calculations (nothing is moved)\n");
+        if (g_stats.fileOk) printf("Starting write: %s\n", g_logName);
+        static int navFlag = 1;
+        rtos::spawn(loggerTask, "logger", LOGGER_STACK_WORDS, LOGGER_PRIORITY, withNav ? &navFlag : nullptr, LOGGER_CORE);
+        rtos::spawn(sensorTask, "sensors", withNav ? NAV_STACK_WORDS : SENSOR_STACK_WORDS, SENSOR_PRIORITY,
+                    withNav ? &navFlag : nullptr, SENSOR_CORE);
+        g_events.wait(EVT_SENSOR_DONE | EVT_LOGGER_DONE, /*all*/ true);
+        printRunReport(withNav && RUN_SPEED_TEST ? &firstRun : nullptr);
+        if (!withNav) firstRun = g_stats;
+    };
+    if constexpr (RUN_SPEED_TEST) speedTest(false);
+    if constexpr (RUN_SPEED_TEST_NAV) speedTest(true);
 
     // 5. Servo sweep: wait for it to finish before navigating
     if constexpr (RUN_SERVO_SWEEP) {
@@ -83,8 +103,22 @@ static void bootTask(void*)
         g_events.wait(EVT_SERVO_TUNE_DONE);
     }
 
+    // 6b. Optional wait before navigation (servos released meanwhile; navigation re-centers them)
+    if constexpr (NAV_START_DELAY_MS > 0) {
+        if constexpr (RUN_SERVO_SWEEP || RUN_SERVO_TUNE) servoReleaseAll();
+        printf("Waiting %.1f s before navigation (NAV_START_DELAY_MS)\n", NAV_START_DELAY_MS / 1e3);
+        uint32_t left = NAV_START_DELAY_MS;
+        while (left > 0) {
+            const uint32_t step = left > 10'000 ? 10'000 : left;
+            vTaskDelay(pdMS_TO_TICKS(step));
+            left -= step;
+            if (left > 0) printf("  navigation starts in %lu s\n", (unsigned long)((left + 999) / 1000));
+        }
+    }
+
     // 7. Navigate forever: EKF on core 0, this task becomes its logger
     startNavigation();
+    startTelemetry();   // radio downlink of the newest nav row (core 1)
     navLoggerLoop();   // never returns
 }
 

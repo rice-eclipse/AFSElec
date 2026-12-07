@@ -12,15 +12,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(FW  ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(GEN ${CMAKE_CURRENT_BINARY_DIR}/fw)
 
-foreach(f flight_state.h flight_state.cpp roll_test.h roll_test.cpp)
+foreach(f flight_state.h flight_state.cpp roll_test.h roll_test.cpp roll_control.h roll_control.cpp
+          pad_indicator.h pad_indicator.cpp)
     configure_file(${FW}/src/${f} ${GEN}/${f} COPYONLY)
 endforeach()
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/config.h ${GEN}/config.h COPYONLY)
+configure_file(${FW}/roll_params.h ${GEN}/roll_params.h COPYONLY)   # the fitted roll response, shared with the firmware
 
 add_executable(navsim
     sim.cpp
     ${GEN}/flight_state.cpp
     ${GEN}/roll_test.cpp
+    ${GEN}/roll_control.cpp
+    ${GEN}/pad_indicator.cpp
     ${FW}/lib/EKF/NavEKF.cpp
 )
 target_include_directories(navsim PRIVATE ${GEN} ${CMAKE_CURRENT_SOURCE_DIR}/stubs ${FW}/lib/EKF)

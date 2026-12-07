@@ -233,7 +233,7 @@ class SimGui:
                         tag = "error"
                     elif "warning" in low:
                         tag = "warn"
-                    elif "STATE ->" in text or "ROLL TEST ->" in text:
+                    elif any(k in text for k in ("STATE ->", "ROLL TEST ->", "ROLL CTRL ->", "PAD SIGNAL")):
                         tag = "event"
                     elif text.startswith(("Original flight", "Simulation:")):
                         tag = "head"

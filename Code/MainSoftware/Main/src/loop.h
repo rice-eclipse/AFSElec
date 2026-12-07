@@ -18,11 +18,18 @@
  */
 #pragma once
 
-void sensorTask(void* unused);
-void loggerTask(void* unused);
+struct RunStats;
 
-/** Prints the "Ending write" line and the measured rates from g_stats. */
-void printRunReport();
+/** arg: nullptr = sensors and logging only; non-null = also the navigation calculations (RUN_SPEED_TEST_NAV). */
+void sensorTask(void* arg);
+/** arg: nullptr = plain speed test; non-null = with navigation (reads the I2C sensors at NAV_TEMP_HZ / NAV_POWER_HZ). */
+void loggerTask(void* arg);
+
+/**
+ * Prints the "Ending write" line and the measured rates from g_stats. For a run with navigation,
+ * `first` (the run without it) is shown next to each rate.
+ */
+void printRunReport(const RunStats* first = nullptr);
 
 /** Opens the navigation log and starts the nav task on core 0. Returns false if there is no log. */
 bool startNavigation();

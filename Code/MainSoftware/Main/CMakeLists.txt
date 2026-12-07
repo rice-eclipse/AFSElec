@@ -37,6 +37,11 @@ set(PICO_CXX_ENABLE_RTTI 1)
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
 
+# Always optimize (also in a Debug configuration, which would otherwise build at -Og): the
+# navigation filter's 15x15 matrix code runs several times slower unoptimized, and that limits how
+# many sensor samples per second it can take. Comes after -Og on the command line, so it wins.
+add_compile_options(-O2)
+
 # Add executable. Default name is the project name, version 0.1
 
 add_executable(Main
@@ -48,10 +53,20 @@ add_executable(Main
         src/servo.cpp
         src/servo_tune.cpp
         src/roll_test.cpp
+        src/roll_control.cpp
+        src/pad_indicator.cpp
+        src/mag_cal.cpp
+        src/mag_fit.cpp
         src/serial_in.cpp
         src/leds.cpp
         src/flight_state.cpp
+        src/telemetry.cpp
         )
+
+# Run from RAM: the whole program is copied from flash at boot. From flash, both cores share a 16 kB
+# instruction cache (core 0: drivers + filter, core 1: SD card + CSV formatting) and every miss
+# waits on the QSPI flash, which slows the sensor/filter loop a lot. Code + data fit in the 520 kB.
+pico_set_binary_type(Main copy_to_ram)
 
 pico_set_program_name(Main "Main")
 pico_set_program_version(Main "0.1")
@@ -99,6 +114,8 @@ set(AFS_LIBS
         SDCard
         FreeRTOS
         EKF
+        RFM95W
+        Telemetry
         ICM45686_test
         MS5611_test
         MMC5983MA_test
@@ -108,6 +125,7 @@ set(AFS_LIBS
         SDCard_test
         FreeRTOS_test
         EKF_test
+        RFM95W_test
         )
 target_link_libraries(Main ${AFS_LIBS})
 

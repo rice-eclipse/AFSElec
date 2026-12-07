@@ -16,7 +16,8 @@
  * Inputs and measurements, each fused whenever it arrives:
  *   imu(t, accel, gyro)   accel [m/s^2] (+9.81 up at rest) and gyro [rad/s]. Drives the prediction.
  *   baroPressure(t, p)    static pressure [mbar], nonlinear ISA model -> altitude
- *   magnetometer(t, m)    magnetic field (any unit) -> heading and tilt (direction only)
+ *   magnetometer(t, m)    magnetic field (any unit) -> heading (and tilt in flight if
+ *                         !magFlightHeadingOnly); never the gyro bias
  *   stationary(t)         "on the pad, not moving": zero velocity + zero rotation rate
  *                         (aligns tilt, learns gyro and vertical accel bias)
  *   position(t, n, e, up, std)  optional external fix (e.g. GPS, converted to local NED)
@@ -35,7 +36,9 @@
  *
  * Cost: the nominal state is integrated on every IMU sample (a few hundred flops). The 15x15
  * covariance is propagated every covarianceStepS (default 5 ms = 200 Hz, ~7 k multiply-adds) and
- * updates use the short covariance form (N^2 M), so the whole filter fits at full sensor rates.
+ * before every measurement update; updates use the short covariance form (N^2 M). The magnetometer
+ * and barometer are fused at most every magFusePeriodS / baroFusePeriodS (default 100 Hz each), so
+ * the IMU can run at its full rate.
  *
  * Stack: the 15x15 matrix temporaries need up to ~9.5 kB (stationary() -> 6-row update; a
  * covariance step needs ~6.5 kB). Call it from a task with >= 16 kB (4096 words) of stack.
@@ -107,6 +110,15 @@ public:
         float magNoise = 0.02f;
         float magGate = ekf::GATE_3DOF_999;
         /**
+         * The magnetometer never changes the gyro bias (a disturbed or uncalibrated field would
+         * otherwise be "explained" as gyro bias, which then corrupts the attitude). In flight:
+         *   true:  heading only (rotation about the vertical), attitude only: it can't tilt the
+         *          estimate, so field errors can't leak gravity into the horizontal velocity
+         *   false: full 3D field direction (heading and tilt), all states except the gyro bias
+         * On the pad it is always heading only.
+         */
+        bool magFlightHeadingOnly = true;
+        /**
          * Readings whose strength differs from the pad reference by more than this fraction are
          * disturbed: de-weighted in proportion (softGates) or rejected.
          */
@@ -128,6 +140,14 @@ public:
         uint32_t maxLagUs = 50'000;
         /** Covariance propagation interval [s]. */
         float covarianceStepS = 0.005f;
+        /**
+         * Fastest magnetometer / barometer fusion [s between fused samples]; samples in between are
+         * skipped (returned as Skipped). Every fusion first brings the covariance up to date (a full
+         * 15x15 propagation), so fusing these sensors at their full rate (~1 kHz) would cost far more
+         * than the IMU itself. 0 = fuse every sample.
+         */
+        float magFusePeriodS = 0.01f;
+        float baroFusePeriodS = 0.01f;
 
         // ---- Initial uncertainty (1 sigma) ----
         float initialPositionStd = 0.5f;           // [m]
@@ -168,6 +188,17 @@ public:
     ekf::UpdateResult magnetometer(uint64_t tUs, const ekf::Vec3& field);
     /** Zero-velocity + zero-rotation pseudo-measurement. Only while certainly at rest on the pad. */
     ekf::UpdateResult stationary(uint64_t tUs);
+    /**
+     * Same, with its own 1-sigma values: velocity [m/s] and rotation rate [rad/s]. The rate part
+     * says "the mean gyro reading since the last call (or clearStationaryWindow()) is the gyro
+     * bias", so give it a large rateStd while the vehicle may still be rotating.
+     * velocityAndGyroBiasOnly: only velocity and the gyro bias may change, not position, attitude
+     * or the accel bias. Use it after a long time without position/velocity measurements (e.g.
+     * after landing): otherwise "velocity is 0" also moves the position and attitude by however
+     * much their old errors were correlated with the velocity error (tens of m and degrees in
+     * flight), and turns a tilt error into a false accel bias. Pair it with gravityDirection().
+     */
+    ekf::UpdateResult stationary(uint64_t tUs, float velStd, float rateStd, bool velocityAndGyroBiasOnly = false);
     /** External position fix relative to the pad (north, east, up) [m] with 1-sigma stdM per axis. */
     ekf::UpdateResult position(uint64_t tUs, float north, float east, float up, float stdM);
     /** Horizontal-only position fix (north, east) [m] with 1-sigma stdM per axis (e.g. "still on the pad"). */
@@ -182,8 +213,13 @@ public:
      * Leveling: the accelerometer reading [m/s^2, body] taken while not accelerating (still, or a
      * steady descent), so it points straight up. Corrects tilt (not heading), with 1-sigma stdDeg.
      * Pass an average over a short window for less noise. Soft-gated like the other sensors.
+     * attitudeOnly: only the attitude may change (position, velocity and biases untouched).
+     * rawAccel: take the direction of the reading as it is, without subtracting the accel bias
+     *   estimate. At rest a sideways accel bias and a tilt look the same, so on the pad the bias
+     *   estimate can wander with the tilt; this assumes no sideways bias instead (~0.06 deg per mg).
      */
-    ekf::UpdateResult gravityDirection(uint64_t tUs, const ekf::Vec3& accelBody, float stdDeg);
+    ekf::UpdateResult gravityDirection(uint64_t tUs, const ekf::Vec3& accelBody, float stdDeg,
+                                       bool attitudeOnly = false, bool rawAccel = false);
     /** Horizontal velocity fix (north, east) [m/s] with 1-sigma stdMps per axis (e.g. a weak "about 0"). */
     ekf::UpdateResult horizontalVelocity(uint64_t tUs, float vn, float ve, float stdMps);
 
@@ -255,6 +291,14 @@ public:
     // ---------------- Biases ----------------
     const ekf::Vec3& accelBias() const { return ba_; }   // body [m/s^2]
     const ekf::Vec3& gyroBias() const { return bg_; }    // body [rad/s]
+    /**
+     * true: no measurement may change the accel or gyro bias (they keep the values learned on the
+     * pad). Use it in flight, where nothing measures them well and a disturbed sensor would
+     * otherwise be "explained" as a bias change.
+     */
+    void setFreezeBiases(bool freeze) { freezeBiases_ = freeze; }
+    bool biasesFrozen() const { return freezeBiases_; }
+    float magStrength() const { return magStrength_; }   // reference field strength (sensor units)
 
     // ---------------- Misc ----------------
     uint64_t timeUs() const { return tUs_; }
@@ -288,7 +332,14 @@ private:
      */
     bool sync(uint64_t tUs, float& lagS);
     void injectError();                // fold the EKF error state into the nominal state
-    ekf::UpdateResult padHeading(const ekf::Vec3& field, float noiseScale);   // heading-only mag update (pad)
+    /**
+     * Every measurement update goes through here: mask (nullptr = all states) says which states it
+     * may change; with setFreezeBiases(true) the bias states are taken out as well.
+     */
+    template <int M>
+    ekf::UpdateResult fuse(const ekf::Vec<M>& y, const ekf::Mat<M, NSTATES>& H, const ekf::Mat<M, M>& R,
+                           float gate, const bool* mask = nullptr);
+    ekf::UpdateResult padHeading(const ekf::Vec3& field, float noiseScale, bool onPad);   // heading-only mag update
     void accumulateNis(const ekf::UpdateResult& r, float& sum, uint32_t& n);
 
     Config cfg_;
@@ -300,6 +351,8 @@ private:
     ekf::Quat q_;
     ekf::Vec3 ba_ = ekf::Vec3::zeros(), bg_ = ekf::Vec3::zeros();
     uint64_t tUs_ = 0;
+    bool magFused_ = false, baroFused_ = false;        // magFusePeriodS / baroFusePeriodS
+    uint64_t lastMagFuseUs_ = 0, lastBaroFuseUs_ = 0;
 
     // Held IMU sample (zero-order hold until the next one)
     ekf::Vec3 accel_ = ekf::Vec3::zeros(), gyro_ = ekf::Vec3::zeros();
@@ -326,6 +379,7 @@ private:
     ekf::Vec3 rollRef_ = ekf::Vec3::zeros();   // unit, perpendicular to axis_
     float padPressure_ = 1013.25f;
     bool inFlight_ = false;
+    bool freezeBiases_ = false;
     uint32_t stale_ = 0;
     uint32_t magDisturbed_ = 0;   // magnetometer readings with the wrong field strength
     float baroNisSum_ = 0.0f, magNisSum_ = 0.0f;
