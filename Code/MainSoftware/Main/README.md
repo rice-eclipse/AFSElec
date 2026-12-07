@@ -1,6 +1,6 @@
 # AFS flight software
 
-Firmware for the AFS flight computer (RP2350B, Version 2 board). It uses the Pico SDK 2.x, C++17, and FreeRTOS SMP on both cores.
+Firmware for the AFS (Active Flight Stabilization) flight computer (RP2350B, Version 2 board). It uses the Pico SDK 2.x, C++17, and FreeRTOS SMP on both cores.
 
 What happens during a flight, and what every log column means: **[FLIGHT_LOG_REFERENCE.md](FLIGHT_LOG_REFERENCE.md)**. Read that first if you're analyzing data.
 
@@ -32,13 +32,14 @@ The steps run in order (see `Main.cpp`); each can be switched in `config.h`:
 1. **Bench tests** of every sensor, the SD card (and optionally FreeRTOS, the radio and a simulated flight through the EKF). Green LED = all passed.
 2. **Sensors** set to their maximum rates. `cal/mag_cal.txt` is loaded.
 3. **Magnetometer calibration** (`RUN_MAG_CAL`, optional): turn the assembled rocket through every orientation for 30 s.
-4. **Speed test** (`RUN_SPEED_TEST`, `RUN_SPEED_TEST_NAV`, optional): every sensor at full rate to the SD card, then again with all the navigation calculations running. It prints the rates and the CPU load.
+4. **Speed test** (`RUN_SPEED_TEST`, `RUN_SPEED_TEST_NAV`, optional, 30 s each): every sensor at full rate to `speedTestLog/log_NNN.csv` (`LOG_PREFIX`), then again with all the in-flight navigation calculations running. That second run writes one row per 1/`NAV_LOG_FLIGHT_HZ` and reads the TMP117/INA219 on core 1, as in flight. It prints the rates and the CPU load.
 5. **Servo sweep and tuning console** (optional).
-6. **Navigation, forever:**
+6. **Start delay** (`NAV_START_DELAY_MS`, 5 s): time to finish setting the rocket on the rail, with the servos released.
+7. **Navigation, forever:**
    - alignment (keep it still);
    - pad hold and the ready signals on the fin tabs;
    - pad re-calibration;
-   - then LAUNCHPAD → POWERED_ASCENT → CRUISING → DESCENT → LANDED, logged to `flights/nav_NNN.csv`;
+   - then LAUNCHPAD → POWERED_ASCENT → CRUISING → DESCENT → LANDED, logged to `flights/nav_NNN.csv` at `NAV_LOG_IDLE_HZ` (10) on the ground and `NAV_LOG_FLIGHT_HZ` (500) in flight;
    - roll test or roll control during flight, if enabled.
 
 ### Tasks and cores
@@ -46,7 +47,8 @@ The steps run in order (see `Main.cpp`); each can be switched in `config.h`:
 | Core | Task | Does |
 |---|---|---|
 | 0 | `nav` | Reads the IMU, KX134, magnetometer and barometer and feeds every sample to the EKF. Also runs the flight state machine, pad hold, roll test / roll control, servos, and the ready signals. |
-| 1 | logger (the boot task) | Writes nav rows to the SD card. It also reads the TMP117 (`NAV_TEMP_HZ`) and INA219 (`NAV_POWER_HZ`), writes calibration files, handles the serial `state` command and the status line, and sends telemetry. |
+| 1 | logger (the boot task) | Writes nav rows to the SD card. It also reads the TMP117 (`NAV_TEMP_HZ`, 50) and INA219 (`NAV_POWER_HZ`, 200), writes calibration files, handles the serial `state` command, and prints a status line every `NAV_STATUS_PERIOD_MS` (2 s). |
+| 1 | `telemetry` (if `TELEMETRY_ENABLED`) | Sends the newest nav row over the RFM95W. |
 
 **Performance** (bench, speed test with navigation):
 - The filter takes about **3,900 IMU samples a second** at about **21 % of core 0**.
@@ -60,7 +62,7 @@ The steps run in order (see `Main.cpp`); each can be switched in `config.h`:
 | Path | Contents |
 |---|---|
 | `config.h` | **Every setting**: boot steps, sensor rates, flight-state thresholds, pad hold, roll test, roll control, servos, logging, tasks and stacks. Each setting is commented. |
-| `roll_params.h` | The measured roll response of the fin tabs. It's written by `AFS_Matlab/FinTabSim/afs_fit_roll_test.m` or the CSV Viewer's Roll / tab fit. Until a roll test has been flown it holds the simulation prior (`ROLL_FIT_MEASURED = false`). |
+| `roll_params.h` | The measured roll response of the fin tabs, written by `AFS_Matlab/FinTabSim/afs_fit_roll_test.m` or the CSV Viewer's Roll / tab fit. **Now measured** from Flight 2's roll test (`ROLL_FIT_MEASURED = true`): 2.61 °/s of roll per degree of tab per m/s, R² 0.98, so `ROLL_CTRL_ENABLE` can be built. Refit after each roll-test flight. |
 | `Main.cpp` | The boot sequence. |
 | `src/loop.cpp` | The speed test, the navigation task (core 0) and the navigation logger (core 1). |
 | `src/boot.cpp` | Startup tests, sensor setup, log files. |
