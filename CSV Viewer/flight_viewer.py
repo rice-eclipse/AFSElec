@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import sys
 
 import numpy as np
@@ -88,7 +89,75 @@ PRESETS = [
     ("High-g accel (nav)", ["high_g_accel_g"]),
     ("EKF load", ["ekf_load_pct"]),
 ]
+# ----------------------------------------------------------------------------------------------
+# Column layouts the AFS flight software logs, for CSVs saved without a header row.
+# The current lists are read from the firmware source when it sits next to this viewer
+# (../Code/MainSoftware/Main/src), so they follow the firmware; the copies below are the fallback.
+# ----------------------------------------------------------------------------------------------
+FIRMWARE_SRC = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                             "..", "Code", "MainSoftware", "Main", "src"))
+_NAV_COLUMNS_V2 = (
+    "t_us,seq,phase,in_flight,flight_state,mach,baro_locked,high_g,high_g_accel_g,"
+    "p_dps,q_dps,r_dps,roll_rate_dps,ax_mps2,ay_mps2,az_mps2,"
+    "speed_mps,pressure_mbar,qbar_pa,tab_deg,tab_us,roll_test,doublet,"
+    "roll_ctrl,roll_angle_deg,roll_cmd_deg,"
+    "qw,qx,qy,qz,roll_deg,pitch_deg,yaw_deg,tilt_deg,tilt_az_deg,"
+    "north_m,east_m,alt_m,vn_mps,ve_mps,vd_mps,baro_alt_m,"
+    "tilt_std_deg,heading_std_deg,alt_std_m,horiz_std_m,"
+    "ba_x_mps2,ba_y_mps2,ba_z_mps2,bg_x_dps,bg_y_dps,bg_z_dps,"
+    "ekf_load_pct,ekf_max_us,imu_n,baro_n,mag_n,dropped,"
+    "imu_temp_c,baro_temp_c,board_temp_c,bus_v,current_ma,power_mw").split(",")
+_NAV_COLUMNS_V1 = (
+    "t_us,seq,phase,in_flight,flight_state,mach,baro_locked,high_g,high_g_accel_g,"
+    "p_dps,q_dps,r_dps,roll_rate_dps,ax_mps2,ay_mps2,az_mps2,"
+    "speed_mps,pressure_mbar,qbar_pa,tab_deg,tab_us,roll_test,doublet,"
+    "qw,qx,qy,qz,roll_deg,pitch_deg,yaw_deg,tilt_deg,tilt_az_deg,"
+    "north_m,east_m,alt_m,vn_mps,ve_mps,vd_mps,baro_alt_m,"
+    "tilt_std_deg,heading_std_deg,alt_std_m,horiz_std_m,"
+    "ba_x_mps2,ba_y_mps2,ba_z_mps2,bg_x_dps,bg_y_dps,bg_z_dps,"
+    "ekf_load_pct,ekf_max_us,imu_n,baro_n,mag_n,dropped").split(",")
+_SENSOR_COLUMNS = (
+    "t_us,seq,fresh,imu_ax_g,imu_ay_g,imu_az_g,imu_gx_dps,imu_gy_dps,imu_gz_dps,imu_temp_c,"
+    "kx_ax_g,kx_ay_g,kx_az_g,mag_x_G,mag_y_G,mag_z_G,baro_mbar,baro_temp_c,baro_alt_m,"
+    "tmp117_c,bus_v,current_ma,power_mw").split(",")
+
+
+def _firmware_header(filename, function):
+    """Column names from logFile.writeHeader({...}) inside `function` of a firmware source file."""
+    import re
+    try:
+        with open(os.path.join(FIRMWARE_SRC, filename), encoding="utf-8", errors="replace") as fh:
+            src = fh.read()
+    except OSError:
+        return None
+    m = re.search(function + r"\s*\(\s*\)\s*\{.*?writeHeader\s*\(\s*\{(.*?)\}\s*\)", src, re.S)
+    if not m:
+        return None
+    body = re.sub(r"//[^\n]*", "", m.group(1))
+    cols = re.findall(r'"([^"]+)"', body)
+    return cols or None
+
+
+def afs_column_layouts():
+    """[(name, columns, source)] the AFS flight software writes, current firmware first."""
+    nav = _firmware_header("loop.cpp", "writeNavHeader")
+    sensor = _firmware_header("boot.cpp", "writeCsvHeader")
+    layouts = [
+        ("Nav log (nav_NNN.csv), current firmware", nav or _NAV_COLUMNS_V2,
+         "firmware source loop.cpp" if nav else "built-in copy"),
+        ("Sensor log (flight_NNN.csv), current firmware", sensor or _SENSOR_COLUMNS,
+         "firmware source boot.cpp" if sensor else "built-in copy"),
+    ]
+    for name, cols in (("Nav log, earlier firmware", _NAV_COLUMNS_V2),
+                       ("Nav log, early firmware (no roll control / power)", _NAV_COLUMNS_V1),
+                       ("Sensor log, earlier firmware", _SENSOR_COLUMNS)):
+        if all(cols != c for _n, c, _s in layouts):
+            layouts.append((name, cols, "built-in copy"))
+    return layouts
+
+
 AUTO_LAYOUT_MAX = 5
+FLIGHT_MARGIN = (1.0, 2.0)   # seconds kept before launch / after landing by "Crop to flight"
 
 # How flights are lined up in time when comparing
 ALIGN_MODES = [("start", "File start"), ("launch", "Launch"), ("burnout", "Burnout"), ("apogee", "Apogee"),
@@ -147,6 +216,36 @@ def fmt_t(t) -> str:
 # ----------------------------------------------------------------------------------------------
 # Data
 # ----------------------------------------------------------------------------------------------
+def write_csv_header(path, names, width):
+    """Add a header row to a headerless CSV in place and return the backup's path.
+
+    The header names the file's `width` columns by position (names past the end of the file are
+    dropped, columns past the end of names become col_N). The data rows are kept byte for byte, the
+    file's line ending is reused, and the untouched original is first copied to <file>.bak
+    (<file>.bak2, … if that exists). The new file is written beside it and swapped in, so a failure
+    can't leave a half-written CSV.
+    """
+    if not Dataset.sniff_headerless(path):
+        raise ValueError("the file already has a header row")
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    eol = b"\r\n" if b"\r\n" in raw[:65536] else b"\n"
+    header = [names[i] if i < len(names) and names[i] else f"col_{i + 1}" for i in range(width)]
+    if len(set(header)) != len(header):
+        raise ValueError("the column names are not unique")
+    backup, n = path + ".bak", 1
+    while os.path.exists(backup):
+        n += 1
+        backup = f"{path}.bak{n}"
+    shutil.copy2(path, backup)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(",".join(header).encode("utf-8") + eol)
+        fh.write(raw)
+    os.replace(tmp, path)
+    return backup
+
+
 class Dataset:
     _next_id = 0
 
@@ -162,15 +261,38 @@ class Dataset:
         self.visible = True
         self.warnings: list[str] = []
 
-        df = pd.read_csv(path, on_bad_lines="skip", skipinitialspace=True, low_memory=False)
+        # A file without a header row (first line all numbers) gets col_1..col_N, so its first row
+        # isn't eaten as column names and each column keeps its position for "Apply column names".
+        self.headerless = self.sniff_headerless(path)
+        self.column_layout = None        # name of the column layout applied to a headerless file
+        self.positions: dict[str, int] = {}   # headerless: column name -> its position in the file
+        if self.headerless:
+            width = max(self.sniff_width(path), 1)
+            df = pd.read_csv(path, header=None, names=[f"col_{i + 1}" for i in range(width)],
+                             on_bad_lines="skip", skipinitialspace=True, low_memory=False)
+        else:
+            df = pd.read_csv(path, on_bad_lines="skip", skipinitialspace=True, low_memory=False)
         df.columns = [str(c).strip() for c in df.columns]
+        if self.headerless:
+            self.positions = {c: i for i, c in enumerate(df.columns)}
         for c in df.columns:
             if not pd.api.types.is_numeric_dtype(df[c]):
                 df[c] = pd.to_numeric(df[c], errors="coerce")
         df = df.dropna(axis=1, how="all")
         if df.empty:
             raise ValueError("no numeric data found")
+        self.positions = {c: i for c, i in self.positions.items() if c in df.columns}
 
+        self.derived: dict[str, str] = {}
+        self.time_unit = "auto"
+        self.zero_start = True
+        self.offset = 0.0
+        self.time = np.zeros(0)
+        self._set_frame(df)
+        self.compute_time()
+
+    def _set_frame(self, df):
+        """Detect the time column, sort by it and reset the column bookkeeping."""
         self.time_col = self.detect_time_column(list(df.columns))
         if self.time_col:
             df = df.dropna(subset=[self.time_col])
@@ -180,13 +302,100 @@ class Dataset:
         self.df = df.reset_index(drop=True)
         self.base_columns = list(self.df.columns)
         self.signature = tuple(self.base_columns)   # files with equal signatures can be compared
-        self.derived: dict[str, str] = {}
-        self.time_unit = "auto"
-        self.zero_start = True
-        self.offset = 0.0
         self._cache: dict[str, np.ndarray] = {}
-        self.time = np.zeros(0)
+
+    @staticmethod
+    def _first_line(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.strip():
+                    return line
+        return ""
+
+    @classmethod
+    def sniff_headerless(cls, path) -> bool:
+        fields = [f.strip() for f in cls._first_line(path).split(",")]
+        fields = [f for f in fields if f]
+        if not fields:
+            return False
+        try:
+            for f in fields:
+                float(f)
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def sniff_width(path, lines=200) -> int:
+        """Most common field count over the first rows (a cut-off row shouldn't set the width)."""
+        counts = {}
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i >= lines:
+                    break
+                if line.strip():
+                    n = line.count(",") + 1
+                    counts[n] = counts.get(n, 0) + 1
+        return max(counts, key=counts.get) if counts else 0
+
+    @property
+    def raw_width(self) -> int:
+        """Columns in the file (for headerless files, including any that were all empty)."""
+        if self.headerless:
+            return max([self.sniff_width(self.path)] + [i + 1 for i in self.positions.values()])
+        return len(self.base_columns)
+
+    def first_rows(self, n=3):
+        """First n data rows as lists of strings, straight from the file (for previews)."""
+        rows, skip_header = [], not self.headerless
+        with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                if skip_header:
+                    skip_header = False
+                    continue
+                rows.append([f.strip() for f in line.rstrip("\r\n").split(",")])
+                if len(rows) >= n:
+                    break
+        return rows
+
+    def positional_names(self):
+        """Current name of each file column by position ('' for columns that were all empty)."""
+        out = [""] * (max(self.positions.values(), default=-1) + 1)
+        for c, i in self.positions.items():
+            out[i] = c
+        return out
+
+    def apply_column_names(self, names, layout_name=None):
+        """Name the columns by position: names[i] is the (i+1)-th column of the file.
+
+        Only for headerless files; can be repeated with another layout. Columns past the end of
+        names are called col_N; names past the end of the file are ignored. Derived signals are
+        kept only if they still evaluate.
+        """
+        if not self.headerless:
+            raise ValueError("this file has its own header row")
+        mapping = {}
+        for c in self.base_columns:
+            i = self.positions.get(c)
+            if i is not None:
+                mapping[c] = names[i] if i < len(names) and names[i] else f"col_{i + 1}"
+        base = self.df[self.base_columns].rename(columns=mapping)
+        keep = ~base.columns.duplicated()
+        base = base.loc[:, keep]
+        self.positions = {mapping[c]: self.positions[c] for c, k in zip(self.base_columns, keep)
+                          if k and c in mapping}
+        self.column_layout = layout_name
+        self.time_unit = "auto"
+        self._set_frame(base)
+        old_derived, self.derived = self.derived, {}
         self.compute_time()
+        for name, expr in old_derived.items():
+            try:
+                self.set_derived(name, expr)
+            except Exception:
+                self.warnings.append(f"{self.name}: derived {name} no longer evaluates, removed")
 
     @staticmethod
     def detect_time_column(cols):
@@ -405,6 +614,40 @@ class Dataset:
                         return float(t[idx[0]])
         return None
 
+    def flight_span(self, margin=True):
+        """(launch, landing) in the current time base, or None if no launch is found.
+
+        Landing is the Landed state; without one, the end of the last in-flight state, then the
+        altitude settling back near the pad after apogee, then the end of the file. With margin,
+        FLIGHT_MARGIN seconds are kept before launch and after landing (clamped to the data).
+        """
+        t = self.time
+        fin = t[np.isfinite(t)]
+        launch = self.event_time("launch")
+        if launch is None or not len(fin):
+            return None
+        landing = self.event_time("landing")
+        st = self.state_column()
+        if landing is None and st:
+            ends = [t1 for _t0, t1, s in self.segments(st) if 1 <= s <= 3]
+            if ends:
+                landing = float(ends[-1])
+        if landing is None:
+            c = self.alt_col()
+            apogee = self.event_time("apogee")
+            if c and apogee is not None:
+                h = self.array(c)
+                pad = np.nanmedian(h[: self._first_second()])
+                after = np.flatnonzero((t > apogee) & (h < pad + 5.0))
+                if len(after):
+                    landing = float(t[after[0]])
+        if landing is None or landing <= launch:
+            landing = float(fin[-1])
+        if margin:
+            launch = max(float(fin[0]), launch - FLIGHT_MARGIN[0])
+            landing = min(float(fin[-1]), landing + FLIGHT_MARGIN[1])
+        return float(launch), float(landing)
+
     def metrics(self):
         """Ordered {name: (value, unit)} of headline numbers for the Compare flights table."""
         m = {}
@@ -469,6 +712,10 @@ class FlightViewBox(pg.ViewBox):
             shift = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             axis = 1 if shift else 0
         super().wheelEvent(ev, axis=axis)
+        if axis == 1 and self.panel is not None:   # Shift+wheel zooms every Y axis of the graph together
+            s = 1.02 ** (ev.delta() * self.state["wheelScaleFactor"])
+            for e in self.panel.extra:
+                e["vb"].scaleBy(y=s, center=e["vb"].mapSceneToView(ev.scenePos()))
 
     def mouseClickEvent(self, ev):
         if self.panel is not None:
@@ -498,6 +745,31 @@ class FlightViewBox(pg.ViewBox):
                 self.main.on_span_selected(mode, x0, x1, self)
             return
         super().mouseDragEvent(ev, axis)
+
+
+class OverlayViewBox(pg.ViewBox):
+    """View box of an extra Y axis, stacked over the graph's main one and sharing its time axis.
+
+    Mouse events over the plot area fall through to the main view box (so zooming, A/B dragging and
+    the menus behave as usual); drags and wheel turns on its own axis still scale it."""
+
+    def __init__(self):
+        super().__init__(enableMenu=False)
+
+    def wheelEvent(self, ev, axis=None):
+        if axis is None:
+            ev.ignore()
+            return
+        super().wheelEvent(ev, axis=axis)
+
+    def mouseDragEvent(self, ev, axis=None):
+        if axis is None:
+            ev.ignore()
+            return
+        super().mouseDragEvent(ev, axis)
+
+    def mouseClickEvent(self, ev):
+        ev.ignore()
 
 
 class OverviewViewBox(pg.ViewBox):
@@ -611,7 +883,8 @@ class PlotPanel(QtWidgets.QFrame):
     def __init__(self, main, title=""):
         super().__init__()
         self.main = main
-        self.series: list[dict] = []   # {key, item, slot, color(optional override)}
+        self.series: list[dict] = []   # {key, item, slot, axis, view, color(optional override)}
+        self.extra: list[dict] = []    # extra Y axes, right of the plot: {vb, axis}; axis 0 is the left one
         self.title = title
         self.setObjectName("plotPanel")
         self.setFixedHeight(DEFAULT_PANEL_H)
@@ -669,6 +942,7 @@ class PlotPanel(QtWidgets.QFrame):
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
         self.legend = self.plot.addLegend(offset=(8, 6), labelTextSize="9pt")
         self.vb.setAutoVisible(y=True)
+        self.vb.sigResized.connect(self._sync_geometry)
         lay.addWidget(self.pw, 1)
         self.grip = HeightGrip(self)
         lay.addWidget(self.grip)
@@ -720,7 +994,22 @@ class PlotPanel(QtWidgets.QFrame):
             ncol = len(files)
         lg.setColumnCount(max(1, ncol))
         for s in order:
-            lg.addItem(s["item"], self.main.series_label(s["key"]))
+            lg.addItem(s["item"], self.legend_label(s))
+
+    def legend_label(self, s):
+        """Series name, tagged with its Y axis when the graph has more than one."""
+        name = self.main.series_label(s["key"])
+        if self.extra:
+            name += f"  [{self.axis_tag(s['axis'])}]"
+        return name
+
+    @staticmethod
+    def axis_tag(k):
+        return "L" if k == 0 else ("R" if k == 1 else f"R{k}")
+
+    @staticmethod
+    def axis_name(k):
+        return "Left" if k == 0 else ("Right" if k == 1 else f"Right {k}")
 
     def pen_for(self, s):
         th = self.main.theme
@@ -748,6 +1037,7 @@ class PlotPanel(QtWidgets.QFrame):
         for s in self.series:
             s["item"].setPen(self.pen_for(s))
         self._relabel()
+        self.update_axis_label()
         self.cursor_line.setPen(pg.mkPen(th["fg2"], width=1, style=Qt.PenStyle.DashLine))
         for ln in self.ab_lines.values():
             ln.setPen(pg.mkPen(th["fg"], width=1.5))
@@ -758,34 +1048,154 @@ class PlotPanel(QtWidgets.QFrame):
         self.setStyleSheet(f"#plotPanel {{ border: 2px solid {border}; border-radius: 4px; }}")
 
     def update_axis_label(self):
-        units = {unit_of(s["key"][1]) for s in self.series}
-        unit = units.pop() if len(units) == 1 else ""
         has_angle = any(is_angle(s["key"][1]) for s in self.series)
         self.unwrap_btn.setVisible(has_angle or self.unwrap)
-        if self.unwrap and has_angle:
-            unit = f"{unit} (unwrapped)" if unit else "(angles unwrapped)"
-        self.plot.setLabel("left", unit)
-        ax = self.plot.getAxis("left")
-        if self.series and all(s["key"][1] in STATE_COLUMNS for s in self.series):
-            ax.setTicks([[(k, v) for k, v in STATE_NAMES.items()]])
-        else:
+        th = self.main.theme
+        multi = bool(self.extra)
+        for k in range(self.n_axes()):
+            ss = [s for s in self.series if s["axis"] == k]
+            units = {unit_of(s["key"][1]) for s in ss}
+            unit = units.pop() if len(units) == 1 else ""
+            if self.unwrap and any(is_angle(s["key"][1]) for s in ss):
+                unit = f"{unit} (unwrapped)" if unit else "(angles unwrapped)"
+            if multi and not unit and ss:   # several axes: name the axis after its signals
+                unit = ", ".join(dict.fromkeys(s["key"][1] for s in ss))
+            # with several axes, an axis holding a single signal takes that signal's color
+            color = self.pen_for(ss[0]).color().name() if multi and len(ss) == 1 else th["fg2"]
+            ax = self.axis_item(k)
+            ax.setPen(color)
+            ax.setTextPen(color)
+            ax.setLabel(unit, color=color)
+            if ss and all(s["key"][1] in STATE_COLUMNS for s in ss):
+                ax.setTicks([[(v, n) for v, n in STATE_NAMES.items()]])
+            else:
+                ax.setTicks(None)
+
+    # ---- extra Y axes ------------------------------------------------------------------
+    def n_axes(self):
+        return 1 + len(self.extra)
+
+    def view_for(self, k):
+        return self.vb if k == 0 else self.extra[k - 1]["vb"]
+
+    def axis_item(self, k):
+        return self.plot.getAxis("left") if k == 0 else self.extra[k - 1]["axis"]
+
+    def _sync_geometry(self, *_):
+        for e in self.extra:
+            e["vb"].setGeometry(self.vb.sceneBoundingRect())
+            e["vb"].linkedViewChanged(self.vb, e["vb"].XAxis)
+
+    def _add_axis(self):
+        k = len(self.extra) + 1
+        vb = OverlayViewBox()
+        self.plot.scene().addItem(vb)
+        vb.setXLink(self.vb)
+        vb.setAutoVisible(y=True)
+        if k == 1:   # the plot's own right axis
+            ax = self.plot.getAxis("right")
+            self.plot.showAxis("right")
+        else:        # further axes stack outward on the right
+            ax = pg.AxisItem("right")
+            self.plot.layout.addItem(ax, 2, 1 + k)
+        ax.linkToView(vb)
+        ax.setLogMode(False, self.log_btn.isChecked())
+        self.extra.append(dict(vb=vb, axis=ax))
+        self._sync_geometry()
+
+    def _drop_axis(self):
+        k = len(self.extra)
+        e = self.extra.pop()
+        ax = e["axis"]
+        if k == 1:
+            ax.linkToView(self.vb)
             ax.setTicks(None)
+            ax.setLabel("")
+            self.plot.hideAxis("right")
+        else:
+            self.plot.layout.removeItem(ax)
+            ax.setParentItem(None)
+            if ax.scene() is not None:
+                ax.scene().removeItem(ax)
+        e["vb"].setXLink(None)
+        if e["vb"].scene() is not None:
+            e["vb"].scene().removeItem(e["vb"])
+
+    def _unplace(self, s):
+        view = s.pop("view", None)
+        s["item"].setClipToView(False)   # clipping needs a view box; the curve is between two now
+        if view is self.vb:
+            self.plot.removeItem(s["item"])
+        elif view is not None:
+            view.removeItem(s["item"])
+
+    def _place(self, s):
+        """Put the series' curve in the view box of its Y axis, creating axes as needed."""
+        while s["axis"] >= self.n_axes():
+            self._add_axis()
+        target = self.view_for(s["axis"])
+        if s.get("view") is target:
+            return
+        self._unplace(s)
+        item = s["item"]
+        if target is self.vb:
+            self.plot.addItem(item)   # picks up the plot's downsampling / clipping / log settings
+        else:
+            target.addItem(item)
+            item.setDownsampling(auto=True, method="peak")
+            item.setClipToView(True)
+            item.setLogMode(False, self.log_btn.isChecked())
+        s["view"] = target
+
+    def _arrange_axes(self):
+        """Renumber the used right axes 1, 2, … and drop the empty ones."""
+        used = sorted({s["axis"] for s in self.series if s["axis"] > 0})
+        remap = {a: i + 1 for i, a in enumerate(used)}
+        for s in self.series:
+            s["axis"] = remap.get(s["axis"], 0)
+            self._place(s)
+        while len(self.extra) > len(used):
+            self._drop_axis()
+
+    def _axes_changed(self):
+        self._arrange_axes()
+        self.restyle()
+        self.update_axis_label()
+        self.fit_y()
+        self.main.series_changed()
+
+    def set_series_axis(self, s, k):
+        s["axis"] = k
+        self._axes_changed()
+
+    def axes_by_unit(self):
+        """One Y axis per unit: the first unit stays on the left, the others get right axes."""
+        units = list(dict.fromkeys(unit_of(s["key"][1]) for s in self.series))
+        for s in self.series:
+            s["axis"] = units.index(unit_of(s["key"][1]))
+        self._axes_changed()
+
+    def single_axis(self):
+        for s in self.series:
+            s["axis"] = 0
+        self._axes_changed()
 
     # ---- series ------------------------------------------------------------------------
     def has(self, key):
         return any(s["key"] == key for s in self.series)
 
-    def add(self, key, slot=None, color=None, visible=True):
+    def add(self, key, slot=None, color=None, visible=True, axis=0):
         if self.has(key):
             return
         if slot is None:
             used = {s["slot"] for s in self.series}
             slot = next(i for i in range(len(used) + 1) if i not in used)
-        s = dict(key=key, slot=slot, color=color)
-        s["item"] = self.plot.plot([], [], name=self.main.series_label(key), connect="finite")
+        s = dict(key=key, slot=slot, color=color, axis=max(0, int(axis or 0)))
+        s["item"] = pg.PlotDataItem([], [], name=self.main.series_label(key), connect="finite")
         ds = self.main.datasets.get(key[0])
         s["item"].setVisible(visible and (ds is None or ds.visible))
         self.series.append(s)
+        self._place(s)
         self.restyle()
         self.refresh_series(s)
         if not self.title:
@@ -795,8 +1205,9 @@ class PlotPanel(QtWidgets.QFrame):
     def remove(self, key):
         for s in list(self.series):
             if s["key"] == key:
-                self.plot.removeItem(s["item"])
+                self._unplace(s)
                 self.series.remove(s)
+        self._arrange_axes()
         self.restyle()
         self.update_axis_label()
         self.main.series_changed()
@@ -818,11 +1229,12 @@ class PlotPanel(QtWidgets.QFrame):
         for s in self.series:
             lbl = self.legend.getLabel(s["item"])
             if lbl is not None:
-                lbl.setText(self.main.series_label(s["key"]), color=self.main.theme["fg"])
+                lbl.setText(self.legend_label(s), color=self.main.theme["fg"])
 
     def fit_y(self):
-        self.vb.enableAutoRange(axis="y")
-        self.vb.setAutoVisible(y=True)
+        for vb in [self.vb] + [e["vb"] for e in self.extra]:
+            vb.enableAutoRange(axis="y")
+            vb.setAutoVisible(y=True)
 
     def _set_unwrap(self, on):
         self.unwrap = on
@@ -832,6 +1244,11 @@ class PlotPanel(QtWidgets.QFrame):
 
     def _set_log(self, on):
         self.plot.setLogMode(y=on)
+        for e in self.extra:
+            e["axis"].setLogMode(False, on)
+        for s in self.series:
+            if s["axis"] > 0:
+                s["item"].setLogMode(False, on)
         self.fit_y()
 
     def _build_series_menu(self):
@@ -851,9 +1268,22 @@ class PlotPanel(QtWidgets.QFrame):
             vis.toggled.connect(lambda on, s=s: (s["item"].setVisible(on), self.main.series_changed()))
             sub.addAction("Analyze…", lambda s=s: self.main.open_analysis([s["key"]]))
             sub.addAction("Change color…", lambda s=s: self._recolor(s))
+            ax = sub.addMenu(f"Y axis: {self.axis_name(s['axis'])}")
+            grp = QtGui.QActionGroup(ax)
+            for k in range(self.n_axes() + 1):
+                a = ax.addAction(self.axis_name(k) if k < self.n_axes() else "New axis on the right")
+                if k < self.n_axes():
+                    a.setCheckable(True)
+                    a.setChecked(s["axis"] == k)
+                    grp.addAction(a)
+                a.triggered.connect(lambda _=False, s=s, k=k: self.set_series_axis(s, k))
             sub.addAction("Plot alone in a new graph", lambda s=s: self.main.add_series([s["key"]], None))
             sub.addAction("Remove", lambda k=s["key"]: self.remove(k))
         m.addSeparator()
+        if len(self.series) > 1:
+            m.addAction("One Y axis per unit", self.axes_by_unit)
+        if self.extra:
+            m.addAction("Put everything on one Y axis", self.single_axis)
         if self.series:
             m.addAction("Analyze this graph…", lambda: self.main.open_analysis([s["key"] for s in self.series]))
         m.addAction("Rename graph…", self._rename)
@@ -873,8 +1303,9 @@ class PlotPanel(QtWidgets.QFrame):
 
     def _clear(self):
         for s in list(self.series):
-            self.plot.removeItem(s["item"])
+            self._unplace(s)
         self.series.clear()
+        self._arrange_axes()
         self.update_axis_label()
         self.main.series_changed()
 
@@ -1140,6 +1571,36 @@ class XYWindow(ToolWindow):
         self.info.setText(f"{total:,} points, {span}.   ● start   ■ end")
         self.pw.setAspectLocked(self.aspect_cb.isChecked())
         self.pw.autoRange()
+
+
+class Flight3DWindow(ToolWindow):
+    """3D replay of the rocket over a blank floor or real terrain (see flight_3d.py)."""
+
+    def __init__(self, main):
+        super().__init__(main, "3D flight view")
+        import flight_3d  # Qt Quick 3D is only loaded when this window is first opened
+        self.resize(1400, 860)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.view = flight_3d.Flight3DView(main, self)
+        lay.addWidget(self.view)
+
+    def closeEvent(self, ev):
+        self.view.shutdown()
+        super().closeEvent(ev)
+
+
+class RollFitWindow(ToolWindow):
+    """Fin-tab roll response fit: roll_params.h constants, per-parameter fits, calculator (roll_fit.py)."""
+
+    def __init__(self, main):
+        super().__init__(main, "Roll / tab fit")
+        import roll_fit  # scipy is only loaded when this window is first opened
+        self.resize(1560, 980)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        self.view = roll_fit.RollFitView(main, self)
+        lay.addWidget(self.view)
 
 
 class CompareWindow(ToolWindow):
@@ -2079,6 +2540,137 @@ class AnalysisWindow(ToolWindow):
                                      f"{k[1]} {kind}")
 
 
+class ColumnNamesDialog(QtWidgets.QDialog):
+    """Pick an AFS log layout for a headerless CSV and preview the names against its first rows."""
+
+    def __init__(self, main, ds=None):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("Apply AFS column names")
+        self.resize(760, 620)
+        self.layouts = afs_column_layouts()
+        lay = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QFormLayout()
+        self.file_combo = QtWidgets.QComboBox()
+        for d in main.datasets.values():
+            tag = f"{d.raw_width} columns" + (", no header" if d.headerless else ", has a header")
+            self.file_combo.addItem(f"{d.label}  ({tag})", d.id)
+        if ds is not None:
+            self.file_combo.setCurrentIndex(max(0, self.file_combo.findData(ds.id)))
+        else:   # first headerless file
+            for i in range(self.file_combo.count()):
+                if main.datasets[self.file_combo.itemData(i)].headerless:
+                    self.file_combo.setCurrentIndex(i)
+                    break
+        self.layout_combo = QtWidgets.QComboBox()
+        form.addRow("File", self.file_combo)
+        form.addRow("Log format", self.layout_combo)
+        lay.addLayout(form)
+        self.note = QtWidgets.QLabel()
+        self.note.setWordWrap(True)
+        lay.addWidget(self.note)
+        self.table = QtWidgets.QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["#", "Column name", "Row 1", "Row 2", "Row 3"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.table, 1)
+        self.all_cb = QtWidgets.QCheckBox("Also apply to the other headerless files with the same number of columns")
+        lay.addWidget(self.all_cb)
+        self.write_cb = QtWidgets.QCheckBox("Also write the names into the CSV file as a header row, so it opens "
+                                            "named next time (the original is kept as <file>.bak)")
+        self.write_cb.setToolTip("Adds one header line at the top of the file. The data rows are not touched.")
+        self.write_cb.setChecked(main.settings.value("names/write_file", False, type=bool))
+        lay.addWidget(self.write_cb)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok |
+                                        QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("Apply names")
+        self.ok_btn = bb.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.file_combo.currentIndexChanged.connect(self._file_changed)
+        self.layout_combo.currentIndexChanged.connect(self._preview)
+        self._file_changed()
+
+    def dataset(self):
+        return self.main.datasets.get(self.file_combo.currentData())
+
+    def columns(self):
+        i = self.layout_combo.currentData()
+        return self.layouts[i][1] if i is not None else []
+
+    def layout_name(self):
+        i = self.layout_combo.currentData()
+        return self.layouts[i][0] if i is not None else None
+
+    def _file_changed(self, *_):
+        ds = self.dataset()
+        width = ds.raw_width if ds else 0
+        self.layout_combo.blockSignals(True)
+        self.layout_combo.clear()
+        best = None
+        for i, (name, cols, src) in enumerate(self.layouts):
+            match = "✓ " if len(cols) == width else ""
+            self.layout_combo.addItem(f"{match}{name} — {len(cols)} columns ({src})", i)
+            if match and best is None:
+                best = self.layout_combo.count() - 1
+        self.layout_combo.setCurrentIndex(best if best is not None else 0)
+        self.layout_combo.blockSignals(False)
+        same = [d for d in self.main.datasets.values()
+                if d is not ds and d.headerless and d.raw_width == width]
+        self.all_cb.setVisible(bool(same))
+        self.all_cb.setText(f"Also apply to the {len(same)} other headerless file"
+                            f"{'s' if len(same) != 1 else ''} with {width} columns")
+        self.all_cb.setChecked(bool(same))
+        self._preview()
+
+    def _preview(self, *_):
+        ds = self.dataset()
+        cols = self.columns()
+        if ds is None:
+            return
+        width = ds.raw_width
+        rows = ds.first_rows(3)
+        msgs = []
+        if not ds.headerless:
+            msgs.append("<b>This file already has a header row</b>, so its columns aren't positional and can't "
+                        "be renamed here.")
+        elif len(cols) == width:
+            msgs.append(f"The {width} columns match this log format. Check the first values look right "
+                        "(e.g. <code>t_us</code> counting up in microseconds).")
+        elif len(cols) > width:
+            msgs.append(f"<span style='color:#e34948'>The file has {width} columns but this format has "
+                        f"{len(cols)}.</span> Only the first {width} names will be used — likely firmware from "
+                        "another version.")
+        else:
+            msgs.append(f"<span style='color:#e34948'>The file has {width} columns but this format has "
+                        f"{len(cols)}.</span> Columns {len(cols) + 1}–{width} keep their <code>col_N</code> names.")
+        self.note.setText(" ".join(msgs))
+        self.ok_btn.setEnabled(ds.headerless)
+        n = max(width, len(cols))
+        self.table.setRowCount(n)
+        dim = QtGui.QColor(self.palette().color(QtGui.QPalette.ColorRole.PlaceholderText))
+        for i in range(n):
+            name = cols[i] if i < len(cols) else f"col_{i + 1}  (no name)"
+            vals = [r[i] if i < len(r) else "" for r in rows] + [""] * (3 - len(rows))
+            items = [str(i + 1), name] + vals
+            for j, text in enumerate(items):
+                it = QtWidgets.QTableWidgetItem(text)
+                if (i >= len(cols) and j == 1) or (i >= width and j >= 2):
+                    it.setForeground(dim)
+                self.table.setItem(i, j, it)
+        self.table.resizeColumnsToContents()
+
+    def targets(self):
+        ds = self.dataset()
+        out = [ds]
+        if self.all_cb.isVisible() and self.all_cb.isChecked():
+            out += [d for d in self.main.datasets.values()
+                    if d is not ds and d.headerless and d.raw_width == ds.raw_width]
+        return out
+
+
 class TextDialog(QtWidgets.QDialog):
     def __init__(self, parent, title, text):
         super().__init__(parent)
@@ -2114,6 +2706,8 @@ KEYS
   F / Home fit all      Y fit Y      + / - zoom in/out     Ctrl+Left / Ctrl+Right pan
   Backspace view back   Shift+Backspace view forward
   M measure cursors on/off     A / B place cursor A / B at the mouse
+  Ctrl+Shift+N apply AFS column names to a CSV saved without a header row
+  Ctrl+Shift+F crop to flight (launch → landing)   Data ▸ Auto-crop new files to flight
   Ctrl+K crop to view   Ctrl+Shift+K crop to A–B   Ctrl+Z undo crop   Ctrl+R reset crop
   S flight-state shading on/off   D derived signal   G new empty graph   T dark/light theme
   Ctrl+0 fit all graphs to the window   Ctrl+Shift+Up / Down active graph taller / shorter
@@ -2131,6 +2725,25 @@ ANALYSIS  (Tools ▸ Analyze signals, Ctrl+Shift+A, or "Analyze…" in a graph's
   * Analysis / XY / Compare open as normal windows (own taskbar + Alt+Tab entry). Window menu
     or Ctrl+Shift+W brings them all back to the front.
 
+ROLL / TAB FIT  (Tools ▸ Roll / tab fit, Ctrl+Shift+R)
+  * Fits roll_accel = B_δ·qbar·tab − B_p·(qbar/V)·p + B_0·qbar to the roll-test rows (or a crop,
+    visible or A–B range), with the servo delay/lag, like afs_fit_roll_test.m.
+  * Gives what roll_params.h needs: RATE_PER_DEG_PER_MPS (steady rate = K·V·(tab − trim)) and
+    TRIM_DEG, plus B_δ, B_p, B_0, delay, R².
+  * Graphs: measured vs model roll rate, and one fit per parameter vs speed / qbar with the
+    test points: tab effectiveness, damping, built-in roll, steady rate map, rate vs angle, tau.
+  * Text report, CSV (parameters + test points), roll_params.h, and a speed/angle calculator.
+
+3D FLIGHT VIEW  (Tools ▸ 3D flight view, Ctrl+3)
+  * Replays a nav log (north_m / east_m / alt_m + qw..qz attitude) as a rocket in 3D.
+  * Space play/pause, Left/Right step 0.1 s (Shift: 1 s), Home/End; speed from 0.05× to 100×.
+  * Views: Chase (drag to orbit, wheel to zoom), Overview, Ground observer, Onboard.
+  * Path color: orange powered, blue coast, purple descent; red fin = board +x side.
+  * Enter a launch site "lat, lon" and Load terrain to replace the blank floor with real
+    elevation + satellite or street-map imagery (cached after the first download).
+  * "Sync with graph cursor": hover the graphs to scrub the 3D view; the replay moves the
+    graph cursor and readout.
+
 COMPARING FLIGHTS
   * Open several logs of the same format (File ▸ Open folder… takes e.g. nav_*.csv).
   * With "Compare mode" on, plotting a column overlays it for every flight of that format:
@@ -2141,6 +2754,10 @@ COMPARING FLIGHTS
   * Tools ▸ Compare flights (Ctrl+Shift+C): apogee, burn time, max speed, ... side by side.
 
 TIPS
+  * Several Y axes in one graph: Series ▾ > a signal > Y axis > Right / New axis on the right,
+    or Series ▾ > "One Y axis per unit". Each axis takes its signal's color and the legend tags
+    signals [L] / [R] / [R2]. Drag or wheel on an axis to scale just that one; Shift+wheel and
+    Fit Y act on all of them. Saved layouts remember the axes.
   * "Unwrap" in a graph's header (shown when it has angle columns, *_deg / *_rad) removes the
     +180° -> -180° jumps so roll/yaw/heading become one continuous angle (two rolls = 720°).
   * Drag columns from the browser onto a graph (or onto the empty area) to plot them.
@@ -2157,6 +2774,7 @@ class MainWindow(QtWidgets.QMainWindow):
     view_changed = QtCore.Signal()
     files_changed = QtCore.Signal()
     ab_changed = QtCore.Signal()
+    cursor_moved = QtCore.Signal(float)   # time under the mouse in the graphs
 
     def __init__(self):
         super().__init__()
@@ -2501,8 +3119,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
         d = mb.addMenu("&Data")
         tbar.addSeparator()
+        act(d, "Apply AFS column names…", lambda: self.apply_column_names_dialog(), "Ctrl+Shift+N",
+            "Name the columns of a CSV saved without a header row, using what the AFS flight software logs",
+            toolbar=True)
+        d.addSeparator()
         act(d, "Crop to view", self.crop_to_view, "Ctrl+K", "Keep only the visible time span", toolbar=True)
         act(d, "Crop to A–B", self.crop_to_ab, "Ctrl+Shift+K", "Keep only the span between the cursors")
+        act(d, "Crop to flight (launch → landing)", self.crop_to_flight, "Ctrl+Shift+F",
+            "Keep only launch to landing (from flight_state, else the accelerometers / altitude)", toolbar=True)
+        self.autocrop_act = act(d, "Auto-crop new files to flight", self.set_autocrop, None,
+                                "Crop to launch → landing whenever files are opened", checkable=True)
+        self.autocrop_act.setChecked(self.settings.value("autocrop", False, type=bool))
         act(d, "Undo crop", self.undo_crop, "Ctrl+Z", "Return to the previous crop", toolbar=True)
         act(d, "Reset crop", self.reset_crop, "Ctrl+R", "Show the full flight", toolbar=True)
         d.addSeparator()
@@ -2537,6 +3164,11 @@ class MainWindow(QtWidgets.QMainWindow):
             toolbar=False)
         act(tl, "New XY plot window", lambda: self.open_xy(new_window=True), None,
             "Open an additional XY plot")
+        act(tl, "Roll / tab fit…", self.open_roll_fit, "Ctrl+Shift+R",
+            "Fit the fin tabs' roll response (roll test or any range) for roll_params.h: rate per degree "
+            "per m/s, trim, damping, servo delay, with fits vs speed and a calculator", toolbar=True)
+        act(tl, "3D flight view…", self.open_3d, "Ctrl+3",
+            "Replay the flight as a 3D rocket over a blank floor or real terrain", toolbar=True)
         act(tl, "Flight summary…", self.flight_summary, None, "Key numbers for each open file")
         act(tl, "Column statistics…", self.column_stats, None, "Statistics of every column over the range")
 
@@ -2645,10 +3277,85 @@ class MainWindow(QtWidgets.QMainWindow):
             self.refresh_all()
         if missing:
             self._warn_alignment(missing)
+        bare = [d for d in opened if d.headerless]
+        if self.autocrop_act.isChecked():
+            self.crop_to_flight(quiet=True)
         self.setWindowTitle(f"{APP_NAME} — {', '.join(d.name for d in self.datasets.values())}")
         n = sum(d.n for d in opened)
-        self.status.showMessage(f"Loaded {', '.join(d.name for d in opened)} ({n:,} rows)", 6000)
+        if bare:
+            self.status.showMessage(
+                f"{', '.join(d.name for d in bare)} {'has' if len(bare) == 1 else 'have'} no column names — "
+                f"use Data ▸ Apply AFS column names… (Ctrl+Shift+N)", 15000)
+        else:
+            self.status.showMessage(f"Loaded {', '.join(d.name for d in opened)} ({n:,} rows)", 6000)
         return opened
+
+    # ---- column names for headerless logs ----------------------------------------------
+    def apply_column_names_dialog(self, ds=None):
+        if not self.datasets:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Open the headerless CSV first.")
+            return
+        if not any(d.headerless for d in self.datasets.values()):
+            QtWidgets.QMessageBox.information(
+                self, APP_NAME, "All open files already have a header row with column names.\n\n"
+                "Apply AFS column names is for CSVs saved without one (the first line is numbers).")
+            return
+        dlg = ColumnNamesDialog(self, ds or self.current_dataset())
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        write = dlg.write_cb.isChecked()
+        self.settings.setValue("names/write_file", write)
+        targets = dlg.targets()
+        self.apply_column_names(targets, dlg.columns(), dlg.layout_name())
+        if write:
+            self.write_column_names(targets, dlg.columns())
+
+    def write_column_names(self, targets, names):
+        """Put the applied names into each file as a header row (backup kept as <file>.bak)."""
+        done, failed = [], []
+        for ds in targets:
+            try:
+                backup = write_csv_header(ds.path, names, ds.raw_width)
+            except Exception as exc:
+                failed.append(f"{ds.name}: {exc}")
+                continue
+            # The file now has a header row, so it is an ordinary named CSV from here on
+            ds.headerless = False
+            ds.positions = {}
+            done.append(f"{ds.name}  (original: {os.path.basename(backup)})")
+        if failed:
+            QtWidgets.QMessageBox.warning(self, "Apply AFS column names",
+                                          "The names were applied in the viewer, but these files could not be "
+                                          "rewritten:\n\n" + "\n".join(failed))
+        if done:
+            self.status.showMessage("Wrote the column names into " + ", ".join(done), 10000)
+
+    def apply_column_names(self, targets, names, layout_name=None):
+        ids = {d.id for d in targets}
+        touched = []
+        for p in list(self.panels):
+            had = [s["key"] for s in p.series if s["key"][0] in ids]
+            for k in had:
+                p.remove(k)
+            if had and not p.series:
+                touched.append(p)
+        for p in touched:
+            self.remove_panel(p)
+        for ds in targets:
+            ds.apply_column_names(names, layout_name)
+            self._align_dataset(ds)
+            for w in ds.warnings:
+                self.status.showMessage(w, 8000)
+        # The files' time base changed (e.g. row index -> t_us), so an old crop no longer applies
+        self.crop, self.crop_history = None, []
+        self.rebuild_tree(select=targets[0])
+        self.auto_layout(ds=targets[0], clear=not self.panels)
+        if self.autocrop_act.isChecked():
+            self.crop_to_flight(quiet=True)
+        self.refresh_all()
+        self.view_changed.emit()
+        what = layout_name or "column names"
+        self.status.showMessage(f"Applied {what} to {', '.join(d.label for d in targets)}", 8000)
 
     # ---- flights (comparing several files) --------------------------------------------
     def _register(self, ds):
@@ -2856,6 +3563,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if ds.color:
                 m.addAction("Reset color", lambda: (setattr(ds, "color", None), self._colors_changed()))
             m.addAction("Rename…", lambda: self.files_table.editItem(self.files_table.item(it.row(), 1)))
+            if ds.headerless:
+                m.addAction("Apply AFS column names…", lambda: self.apply_column_names_dialog(ds))
             m.addAction("Close file", lambda: self.close_file(ds))
             m.addSeparator()
         m.addAction("Show all", self.show_all)
@@ -3610,6 +4319,29 @@ class MainWindow(QtWidgets.QMainWindow):
         if r:
             self.apply_crop(*r)
 
+    def flight_span(self):
+        """Launch → landing covering every visible file, or None."""
+        spans = [s for s in (d.flight_span() for d in self.datasets.values() if d.visible) if s]
+        if not spans:
+            return None
+        return min(s[0] for s in spans), max(s[1] for s in spans)
+
+    def crop_to_flight(self, quiet=False):
+        span = self.flight_span()
+        if span is None:
+            if not quiet:
+                self.status.showMessage("No launch found to crop to (needs flight_state, accelerometers "
+                                        "or altitude)", 6000)
+            return
+        self.apply_crop(*span)
+        self.status.showMessage(f"Cropped to flight: {span[0]:.2f} → {span[1]:.2f} s "
+                                f"({span[1] - span[0]:.1f} s)", 6000)
+
+    def set_autocrop(self, on):
+        self.settings.setValue("autocrop", on)
+        if on and self.datasets and not self.crop:
+            self.crop_to_flight(quiet=True)
+
     def crop_to_ab(self):
         if not self.measure_on:
             self.status.showMessage("Turn on the measurement cursors (M) and place A and B first", 5000)
@@ -3640,6 +4372,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cursor_t = panel.vb.mapSceneToView(pos).x()
         for p in self.panels:
             p.cursor_line.setValue(self.cursor_t)
+        if not self.readout_timer.isActive():
+            self.readout_timer.start()
+        self.cursor_moved.emit(self.cursor_t)
+
+    def set_time_marker(self, t):
+        """Put the graph cursor (and readout) at t, e.g. to follow the 3D replay."""
+        self.cursor_t = t
+        for p in self.panels:
+            p.cursor_line.setValue(t)
         if not self.readout_timer.isActive():
             self.readout_timer.start()
 
@@ -3814,6 +4555,32 @@ class MainWindow(QtWidgets.QMainWindow):
         w.bring_up()
         return w
 
+    def open_roll_fit(self):
+        if not self.datasets:
+            return
+        w = self._existing(RollFitWindow)
+        if w is None:
+            try:
+                w = RollFitWindow(self)
+            except ImportError as exc:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, f"The roll fit needs scipy:\n  pip install scipy\n\n{exc}")
+                return
+        w.bring_up()
+        return w
+
+    def open_3d(self):
+        if not self.datasets:
+            return
+        w = self._existing(Flight3DWindow)
+        if w is None:
+            try:
+                w = Flight3DWindow(self)
+            except Exception as exc:  # e.g. Qt Quick 3D missing or no GPU support
+                QtWidgets.QMessageBox.warning(self, APP_NAME, f"Couldn't open the 3D view:\n{exc}")
+                return
+        w.bring_up()
+        return w
+
     def flight_summary(self):
         lines = []
         for ds in self.datasets.values():
@@ -3935,11 +4702,14 @@ class MainWindow(QtWidgets.QMainWindow):
             "compare_mode": self.compare_mode, "align": self.align_mode,
             "files": [{"path": d.path, "time_col": d.time_col, "time_unit": d.time_unit,
                        "zero_start": d.zero_start, "offset": d.offset, "derived": d.derived,
-                       "label": d.label, "color": d.color, "visible": d.visible}
+                       "label": d.label, "color": d.color, "visible": d.visible,
+                       **({"column_names": d.positional_names(), "column_layout": d.column_layout}
+                          if d.headerless else {})}
                       for d in self.datasets.values()],
             "graphs": [{"title": p.title, "log_y": p.log_btn.isChecked(), "height": p.height(), "unwrap": p.unwrap,
                         "series": [{"file": ids.index(s["key"][0]), "column": s["key"][1], "slot": s["slot"],
-                                    "color": s.get("color"), "visible": s["item"].isVisible()}
+                                    "color": s.get("color"), "visible": s["item"].isVisible(),
+                                    "axis": s["axis"]}
                                    for s in p.series]} for p in self.panels],
             "crop": self.crop, "x_range": self.x_range(), "shade": self.shade_states,
         }
@@ -3983,6 +4753,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 finally:
                     QtWidgets.QApplication.restoreOverrideCursor()
                 self._register(ds)
+            if f.get("column_names") and ds.headerless:
+                if ds.positional_names() != f["column_names"]:
+                    ds.apply_column_names(f["column_names"], f.get("column_layout"))
             ds.label = f.get("label") or ds.short
             ds.color = f.get("color")
             ds.visible = f.get("visible", True)
@@ -4014,7 +4787,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 ds = files[s["file"]] if s["file"] < len(files) else None
                 if ds is not None and s["column"] in ds.df:
                     p.add((ds.id, s["column"]), slot=s.get("slot"), color=s.get("color"),
-                          visible=s.get("visible", True))
+                          visible=s.get("visible", True), axis=s.get("axis", 0))
             if g.get("log_y"):
                 p.log_btn.setChecked(True)
             if g.get("unwrap"):
