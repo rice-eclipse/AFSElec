@@ -51,10 +51,10 @@ constexpr const char* CAL_DIR      = "cal";
 constexpr const char* MAG_CAL_FILE = "cal/mag_cal.txt";
 constexpr const char* NAV_CAL_FILE = "cal/nav_cal.txt";
 
-// 3. Speed test: all sensors at full rate logged to flights/flight_NNN.csv, then a rate report
+// 3. Speed test: all sensors at full rate logged to <LOG_PREFIX>NNN.csv (see Recording), then a rate report
 constexpr bool     RUN_SPEED_TEST     = true;
 constexpr uint32_t RECORD_DURATION_MS = 30'000;   // how long it records
-// 3b. The speed test again (same length, next flights/flight_NNN.csv), with the navigation task's
+// 3b. The speed test again (same length, the next <LOG_PREFIX>NNN.csv), with the navigation task's
 //     calculations also running on core 0 on every sample, as in flight (boost/coast): EKF in flight
 //     mode with biases frozen (IMU, magnetometer, barometer), high-g blend, Mach lockout, flight state
 //     machine, raw stillness, the roll control law (always active here) and the nav row values at
@@ -107,7 +107,7 @@ constexpr uint8_t  BARO_TEMP_EVERY = 10;     // MS5611: one temperature conversi
 // ============================================================================
 constexpr uint32_t SAMPLE_QUEUE_LEN   = 512;     // snapshots buffered between the sensor and logger tasks
 
-// Each run gets a new file (flights/flight_000.csv, flight_001.csv, ...), so nothing is overwritten
+// Speed test logs: each run gets a new file (speedTestLog/log_000.csv, log_001.csv, ...), so nothing is overwritten
 constexpr const char* LOG_PREFIX = "speedTestLog/log_";
 constexpr const char* LOG_SUFFIX = ".csv";
 
@@ -375,13 +375,15 @@ constexpr float HIGHG_SIGN[3] = {-1.0f, 1.0f, 1.0f};
 // acceleration vs. tab deflection at different speeds. Every servo in ROLL_TEST_SERVOS gets the
 // same angle (the same angle on each tab rolls the same way); any other servo stays centered.
 // The tabs are very effective: at a held tab angle the roll rate settles at about
-// ROLL_FIT_RATE_PER_DEG_PER_MPS * V per degree (sim prior ~3.6: ~300 deg/s per degree at 83 m/s).
-// So each doublet's amplitude is chosen for a target roll rate at the speed when it starts:
+// ROLL_FIT_RATE_PER_DEG_PER_MPS * V per degree (measured on Flight 2: 2.61, ~215 deg/s per degree
+// at 83 m/s; the sim prior was 3.6). So each doublet's amplitude is chosen for a target roll rate
+// at the speed when it starts:
 //     amp = ROLL_TEST_RATES_DPS[k] / (|ROLL_FIT_RATE_PER_DEG_PER_MPS| * V), within MIN..MAX_DEG
 // After a fitted flight roll_params.h holds the measured value, so the next test aims better.
 // Timeline (83 m/s at burnout, ~6 s coast): starts 0.3 s after burnout, one doublet per second
-// (+amp 0.3 s, -amp 0.3 s, center 0.4 s), target rates 180/360 deg/s in turn (amp ~0.5 deg at
-// 83 m/s up to ~3 deg at 17 m/s), ends when the climb rate drops below 15 m/s -> about 5 doublets.
+// (+amp 0.3 s, -amp 0.3 s, center 0.4 s), target rates 180/360 deg/s in turn (amp 1 deg, the
+// minimum, and ~1.7 deg at 83 m/s, up to ~4-8 deg at 17 m/s), ends when the climb rate drops below
+// ROLL_TEST_STOP_VS_MPS (10 m/s) or ROLL_TEST_MAX_MS after burnout -> about 5-6 doublets.
 // ROLL_TEST_ENABLE is at the top of this file.
 constexpr int      ROLL_TEST_SERVOS[]       = {0, 1, 2, 3};   // servo indices: 0..3 = PWM1..PWM4 (fin tabs)
 constexpr uint32_t ROLL_TEST_START_MS       = 300;      // wait after burnout
