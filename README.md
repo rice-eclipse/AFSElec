@@ -1,6 +1,6 @@
-# Rice ECLIPSE AFS
+# Rice ECLIPSE AFS: Active Flight Stabilization
 
-This is the official GitHub repository for Rice ECLIPSE AFS: a flight computer for a model rocket that has servo-driven **tabs on its fins**.
+This is the official GitHub repository for Rice ECLIPSE AFS (Active Flight Stabilization): a flight computer for a model rocket that has servo-driven **tabs on its fins**.
 
 The custom RP2350B board does the following:
 - reads an IMU, a high-g accelerometer, a magnetometer, a barometer, a temperature sensor and a power monitor;
@@ -53,7 +53,7 @@ flowchart LR
     FIT -->|measured roll response| RP
 ```
 
-**The roll loop.** First fly with `ROLL_TEST_ENABLE`: during coast the tabs do small doublets, and the log records how fast the rocket rolls for each tab angle. Fit that data (`afs_fit_roll_test.m`, or the CSV Viewer's Roll / tab fit). The fit writes `roll_params.h`. Then fly with `ROLL_CTRL_ENABLE`, which uses those numbers to hold roll at 0. A roll program, for example 0 → 90° → 0, is optional. Details: [FinTabSim README](AFS_Matlab/FinTabSim/README.md).
+**The roll loop.** First fly with `ROLL_TEST_ENABLE`: during coast the tabs do small doublets, and the log records how fast the rocket rolls for each tab angle. Fit that data (`afs_fit_roll_test.m`, or the CSV Viewer's Roll / tab fit). The fit writes `roll_params.h`. Then fly with `ROLL_CTRL_ENABLE`, which uses those numbers to hold roll at 0. A roll program, for example 0 → 90° → 0, is optional. **Status:** Flight 2 (Dec 5, 2026) flew the roll test, and `roll_params.h` now holds its fit (2.61 °/s of roll per degree of tab per m/s, R² 0.98), so roll control can be flown next. Details: [FinTabSim README](AFS_Matlab/FinTabSim/README.md).
 
 ---
 
@@ -106,7 +106,8 @@ These settings are in `Code/MainSoftware/Main/config.h`:
 |---|---|---|
 | `NAV_SERIAL_STATE_CMD`, `NAV_SERIAL_STATE_MANUAL` | `false` | Bench only. Manual mode **pauses launch detection**. |
 | `RUN_MAG_CAL` | `false` | The magnetometer calibration is done once on the ground. The result is saved to `cal/mag_cal.txt` and loaded at every boot. |
-| `RUN_SPEED_TEST`, `RUN_SPEED_TEST_NAV`, `RUN_SERVO_TUNE` | `false` | Bench tests. They delay navigation. |
+| `RUN_SPEED_TEST`, `RUN_SPEED_TEST_NAV`, `RUN_SERVO_TUNE` | `false` | Bench tests. They delay navigation (the speed tests by 60 s). |
+| `NAV_START_DELAY_MS` | as needed (5 s now) | Time after power-up to finish setting the rocket on the rail before alignment, which needs it still. |
 | `ROLL_TEST_ENABLE` / `ROLL_CTRL_ENABLE` | one or neither | Both drive the fin tabs. Roll control needs a measured `roll_params.h`. |
 | `RADIO_ENABLED` | as needed | The radio shares GPIO 0–3 with the LEDs, so the LEDs don't work while it's on. |
 
@@ -123,8 +124,8 @@ See [Flight log reference §1](Code/MainSoftware/Main/FLIGHT_LOG_REFERENCE.md).
 
 | Path | Written by | Contents |
 |---|---|---|
-| `flights/nav_NNN.csv` | every power-up | The navigation log: flight state, attitude, position, velocity, rates, roll test/control, biases, temperatures and power. 10 rows/s on the ground, `NAV_LOG_FLIGHT_HZ` in flight. Every column is described in the [Flight log reference](Code/MainSoftware/Main/FLIGHT_LOG_REFERENCE.md). |
-| `<LOG_PREFIX>NNN.csv` | the speed test | Raw sensor readings at full rate (bench) |
+| `flights/nav_NNN.csv` | every power-up | The navigation log: flight state, attitude, position, velocity, rates, roll test/control, biases, temperatures and power. 10 rows/s on the ground (`NAV_LOG_IDLE_HZ`), 500 rows/s in flight (`NAV_LOG_FLIGHT_HZ`). Every column is described in the [Flight log reference](Code/MainSoftware/Main/FLIGHT_LOG_REFERENCE.md). |
+| `speedTestLog/log_NNN.csv` | the speed tests (`LOG_PREFIX`) | Raw sensor readings (bench) |
 | `cal/mag_cal.txt` | `RUN_MAG_CAL` | Magnetometer hard/soft-iron calibration and its quality. The previous one is kept as `mag_cal_prev.txt`, and the raw samples are saved as `mag_cal_samples.csv`. |
 | `cal/nav_cal.txt` | every navigation calibration | Gyro/accel biases, attitude, pad pressure, magnetic field. One block is added per calibration. |
 
@@ -143,6 +144,6 @@ Files are numbered, so nothing is overwritten.
 
 ## Repository notes
 
-- KiCad writes `_autosave-*`, `~*.lck` and `*-backups/` files. Don't commit the lock files, and commit the autosave files only if you mean to.
+- KiCad writes `_autosave-*`, `~*.lck` and `*-backups/` files, and macOS writes `.DS_Store`. `.gitignore` keeps the lock, autosave and `.DS_Store` files out of new commits. Older ones under `Version1/` are still tracked.
 - The flight logs are tens of MB each. GitHub warns above 50 MB and refuses files over 100 MB. For bigger logs, consider [Git LFS](https://git-lfs.com/).
 - Build folders (`build/`) are generated and shouldn't be committed.
