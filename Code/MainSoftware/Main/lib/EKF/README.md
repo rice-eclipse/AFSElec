@@ -74,6 +74,11 @@ How it works:
 * **Strapdown integration at the full IMU rate.** The nominal state (position, velocity, quaternion)
   is integrated on every IMU sample. The 15x15 covariance is propagated every 5 ms
   (`covarianceStepS`) from the accumulated delta-velocity/angle, so 6.4 kHz IMU data is affordable.
+* **Magnetometer and barometer fused at most every 10 ms** (`magFusePeriodS`, `baroFusePeriodS`;
+  readings in between return `Skipped`). Every measurement update first brings the covariance up
+  to date with a full 15x15 step, so fusing these ~1 kHz sensors on every reading would cost far
+  more than the IMU. On the flight computer this keeps the filter at ~4,000 IMU samples/s using
+  ~21 % of a core.
 * **Error-state EKF.** The filter estimates small errors (position, velocity, a 3-component
   rotation, the two biases) and folds them into the nominal state after every update. Attitude is
   therefore always a proper unit quaternion, with no singularities.
@@ -142,6 +147,7 @@ transonic Mach lockout in the nav loop still removes the barometer completely ne
 | `rocketRollRefAxis` | {0, 1, 0} | Body axis perpendicular to the nose that sets roll 0 in `rocketAngles()` |
 | `launchAccel` | 2 g | Upward acceleration that switches to flight mode (or call `setInFlight(true)`) |
 | `covarianceStepS` | 5 ms | Covariance propagation interval |
+| `magFusePeriodS`, `baroFusePeriodS` | 10 ms | Fastest magnetometer / barometer fusion (0 = every reading) |
 | `maxLagUs` | 50 ms | How late a measurement may be and still be fused |
 
 Cost and memory:
