@@ -36,8 +36,8 @@ static void cleanup()
 
 // Params fields, by name (float, uint32 or bool, all set from a MATLAB double)
 #define PARAM_FIELDS(X) \
-    X(ratePerDegPerMps, float) X(trimDeg, float) X(kp, float) X(ki, float) X(iMaxDeg, float) \
-    X(rateMaxDps, float) X(cmdSlewDps, float) X(defMaxDeg, float) X(speedFloorMps, float) \
+    X(ratePerDegPerMps, float) X(trimDeg, float) X(rollDampBP, float) X(kp, float) X(ki, float)     X(rateTauS, float) X(rateGainMax, float) X(iMaxDeg, float) \
+    X(rateMaxDps, float) X(cmdSlewDps, float) X(cmdAccelDps2, float) X(predictMs, float) X(defMaxDeg, float) X(speedFloorMps, float) \
     X(qbarMinPa, float) X(startMs, uint32_t) X(inBoost, bool) X(abortDps, float) X(abortErrDeg, float) \
     X(abortHoldMs, uint32_t) \
     X(periodUs, uint32_t) X(bench, bool) X(benchSpeedMps, float) X(program, bool)
