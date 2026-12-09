@@ -162,19 +162,42 @@ P.ctrl.tEnable   = tRod + 0.05;        % s, earliest time the tabs may move
 P.ctrl.qbarMin   = 200;                % Pa (~18 m/s), below this the tabs are held at zero
 P.ctrl.qbarFloor = 400;                % Pa, floor used in the gain schedule
 P.ctrl.defMax    = deg2rad(12);        % rad, commanded limit (inside the mechanical stop)
-% Roll: PID on roll angle, gains in angular-acceleration units
-P.ctrl.roll.Kp   = 400;
-P.ctrl.roll.Ki   = 400;
-P.ctrl.roll.Kd   = 25;
-P.ctrl.roll.iMax = 1.5;                % rad s
-% Pitch/yaw: hold P.ctrl.targetDir (set Kp = Ki = 0 for rate damping only)
+% Roll law: 1 = the flight computer's (roll_control.cpp: rate command from the angle error,
+% roll-rate feedback, 1/V schedule from roll_params.h, gains from config.h), when
+% roll_params.h is measured; 0 = the PID below.
+P.ctrl.roll.law  = double(P.roll.measured);
+cfg = afs_read_fw_config({'ROLL_CTRL_KP', 'ROLL_CTRL_KI', 'ROLL_CTRL_RATE_TAU_S', 'ROLL_CTRL_RATE_GAIN_MAX', ...
+    'ROLL_CTRL_I_MAX_DEG', 'ROLL_CTRL_RATE_MAX_DPS', 'ROLL_CTRL_CMD_SLEW_DPS', 'ROLL_CTRL_DEF_MAX_DEG', ...
+    'ROLL_CTRL_SPEED_FLOOR_MPS', 'ROLL_CTRL_QBAR_MIN_PA', 'ROLL_PROGRAM_T_MS', 'ROLL_PROGRAM_DEG', ...
+    'ROLL_CTRL_CMD_ACCEL_DPS2', 'ROLL_CTRL_PREDICT_MS'});
+P.ctrl.fw = struct('kp', cfg.ROLL_CTRL_KP, 'ki', cfg.ROLL_CTRL_KI, 'rateTauS', cfg.ROLL_CTRL_RATE_TAU_S, ...
+    'rateGainMax', cfg.ROLL_CTRL_RATE_GAIN_MAX, 'iMaxDeg', cfg.ROLL_CTRL_I_MAX_DEG, ...
+    'rateMaxDps', cfg.ROLL_CTRL_RATE_MAX_DPS, 'cmdSlewDps', cfg.ROLL_CTRL_CMD_SLEW_DPS, ...
+    'defMaxDeg', cfg.ROLL_CTRL_DEF_MAX_DEG, 'speedFloorMps', cfg.ROLL_CTRL_SPEED_FLOOR_MPS, ...
+    'qbarMinPa', cfg.ROLL_CTRL_QBAR_MIN_PA, 'cmdAccelDps2', cfg.ROLL_CTRL_CMD_ACCEL_DPS2, ...
+    'predictMs', cfg.ROLL_CTRL_PREDICT_MS);
+% Roll PID (law 0), gains in angular-acceleration units. Sized for the measured plant:
+% ~6 rad/s bandwidth, which keeps ~40 deg of phase margin with the 42 ms servo delay.
+P.ctrl.roll.Kp   = 36;
+P.ctrl.roll.Ki   = 18;
+P.ctrl.roll.Kd   = 10;
+P.ctrl.roll.iMax = 0.5;                % rad s
+% Pitch/yaw: hold P.ctrl.targetDir (set Kp = Ki = 0 for rate damping only). Off for now: the
+% flight computer controls roll only, and the measured tabs are too weak to trim much
+% against this rocket's static stability (it ran at its travel limit most of the flight).
+P.ctrl.py.enable = 0;
 P.ctrl.py.Kp     = 30;
 P.ctrl.py.Ki     = 20;
 P.ctrl.py.Kd     = 6;
 P.ctrl.py.iMax   = deg2rad(10);
-% Roll program: roll-angle command steps (s, rad)
-P.ctrl.rollProg.t   = [0 2 4.5];
-P.ctrl.rollProg.phi = deg2rad([0 90 0]);
+% Roll program: roll-angle command steps (s, rad), the firmware's ROLL_PROGRAM_T_MS / _DEG
+P.ctrl.rollProg.t   = cfg.ROLL_PROGRAM_T_MS/1000;
+P.ctrl.rollProg.phi = deg2rad(cfg.ROLL_PROGRAM_DEG);
+% Tab replay (afs_compare_flight): when enable = 1 the flight computer outputs these logged tab
+% commands (rad, all tabs alike, held between samples) instead of running the control law
+P.ctrl.replay.enable = 0;
+P.ctrl.replay.t      = [0 1];
+P.ctrl.replay.tabRad = [0 0];
 % Nominal inertia and CG the controller assumes (mid-flight values)
 P.ctrl.Inom      = diag([1.5e-3, mean(P.mass.IyyTable([1 end])), mean(P.mass.IyyTable([1 end]))]);
 P.ctrl.xCgNom    = mean(P.mass.xCgTable([1 end]));

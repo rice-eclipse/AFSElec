@@ -65,7 +65,8 @@ c('Clock/1',            'Flight Computer/1');
 c('Sensors/1',          'Flight Computer/2');
 c('Sensors/2',          'Flight Computer/3');
 c('Sensors/3',          'Flight Computer/4');
-c('Roll Program/1',     'Flight Computer/5');
+c('Sensors/4',          'Flight Computer/5');
+c('Roll Program/1',     'Flight Computer/6');
 c('Flight Computer/1',  'Fin Tab Servos/1');
 c('Fin Tab Servos/1',   'Rocket Plant/1');
 c('Wind Model/1',       'Rocket Plant/2');
@@ -132,7 +133,8 @@ add_block('simulink/Sources/In1', [sys '/x']);
 add_block('simulink/Sources/In1', [sys '/aux']);
 sel(sys, 'Body Rates', '[11 12 13]', '13');
 sel(sys, 'Quaternion', '[7 8 9 10]', '13');
-sel(sys, 'Dynamic Pressure', '4', '8');
+sel(sys, 'Dynamic Pressure', '4', '9');
+sel(sys, 'Airspeed', '9', '9');
 add_block('simulink/Sources/Constant', [sys '/Gyro Bias'], 'Value', 'P.sens.gyroBias');
 add_block('simulink/Sources/Band-Limited White Noise', [sys '/Gyro Noise'], ...
     'Cov', 'P.sens.gyroNoise*[1 1 1]', 'Ts', 'P.sens.Ts', 'seed', 'P.sens.gyroSeed');
@@ -143,6 +145,7 @@ add_block('simulink/Math Operations/Sum', [sys '/qbar Sum'], 'Inputs', '++');
 add_block('simulink/Sinks/Out1', [sys '/gyro']);
 add_block('simulink/Sinks/Out1', [sys '/quat']);
 add_block('simulink/Sinks/Out1', [sys '/qbar']);
+add_block('simulink/Sinks/Out1', [sys '/speed']);
 c = @(a, b) add_line(sys, a, b, 'autorouting', 'smart');
 c('x/1', 'Body Rates/1');
 c('x/1', 'Quaternion/1');
@@ -155,6 +158,8 @@ c('qbar Noise/1', 'qbar Sum/2');
 c('Gyro Sum/1', 'gyro/1');
 c('Quaternion/1', 'quat/1');
 c('qbar Sum/1', 'qbar/1');
+c('aux/1', 'Airspeed/1');
+c('Airspeed/1', 'speed/1');
 Simulink.BlockDiagram.arrangeSystem(sys);
 end
 
@@ -162,7 +167,7 @@ end
 function build_flight_computer(sys)
 add_block('simulink/Ports & Subsystems/Subsystem', sys);
 clear_subsystem(sys);
-names = {'t', 'gyro', 'quat', 'qbar', 'phiCmd'};
+names = {'t', 'gyro', 'quat', 'qbar', 'speed', 'phiCmd'};
 for k = 1:numel(names)
     add_block('simulink/Sources/In1', [sys '/' names{k}]);
     add_block('simulink/Discrete/Zero-Order Hold', [sys '/ZOH ' names{k}], ...
@@ -170,9 +175,9 @@ for k = 1:numel(names)
     add_line(sys, [names{k} '/1'], ['ZOH ' names{k} '/1'], 'autorouting', 'smart');
 end
 mlfcn([sys '/Controller'], ...
-    {'function [deltaCmd, ctrlOut] = fcn(t, gyro, quat, qbar, phiCmd, P)'
+    {'function [deltaCmd, ctrlOut] = fcn(t, gyro, quat, qbar, speed, phiCmd, P)'
      '% Fin-tab flight control law (see afs_controller.m). Runs at P.sens.Ts.'
-     '[deltaCmd, ctrlOut] = afs_controller(P, t, gyro, quat, qbar, phiCmd);'});
+     '[deltaCmd, ctrlOut] = afs_controller(P, t, gyro, quat, qbar, speed, phiCmd);'});
 for k = 1:numel(names)
     add_line(sys, ['ZOH ' names{k} '/1'], sprintf('Controller/%d', k), 'autorouting', 'smart');
 end
@@ -185,10 +190,13 @@ end
 
 %% =================================================================== servos
 function build_servos(sys)
-% First-order servo with slew-rate and travel limits, one per tab (vector of 4).
+% Pure delay, then a first-order servo with slew-rate and travel limits, one per tab
+% (vector of 4). Delay + tau = the servo delay measured by the roll test (roll_params.h).
 add_block('simulink/Ports & Subsystems/Subsystem', sys);
 clear_subsystem(sys);
 add_block('simulink/Sources/In1', [sys '/deltaCmd']);
+add_block('simulink/Continuous/Transport Delay', [sys '/Servo Delay'], ...
+    'DelayTime', 'P.servo.delay', 'InitialOutput', '0', 'BufferSize', '4096');
 add_block('simulink/Math Operations/Sum', [sys '/Error'], 'Inputs', '+-');
 add_block('simulink/Math Operations/Gain', [sys '/1 over tau'], 'Gain', '1/P.servo.tau');
 add_block('simulink/Discontinuities/Saturation', [sys '/Slew Limit'], ...
@@ -198,7 +206,8 @@ add_block('simulink/Continuous/Integrator', [sys '/Tab Angle'], ...
     'UpperSaturationLimit', 'P.servo.defMax', 'LowerSaturationLimit', '-P.servo.defMax');
 add_block('simulink/Sinks/Out1', [sys '/delta']);
 c = @(a, b) add_line(sys, a, b, 'autorouting', 'smart');
-c('deltaCmd/1', 'Error/1');
+c('deltaCmd/1', 'Servo Delay/1');
+c('Servo Delay/1', 'Error/1');
 c('Error/1', '1 over tau/1');
 c('1 over tau/1', 'Slew Limit/1');
 c('Slew Limit/1', 'Tab Angle/1');
@@ -217,7 +226,7 @@ add_block('simulink/Sources/In1', [sys '/t']);
 mlfcn([sys '/Aerodynamics & Propulsion'], ...
     {'function [F_B, M_B, aux] = fcn(x, delta, wind, t, P)'
      '% Body-frame forces/moments: thrust, drag, body lift, fins, fin tabs.'
-     '% aux = [alpha; beta; mach; qbar; aoaTotal; thrust; mass; xCg]'
+     '% aux = [alpha; beta; mach; qbar; aoaTotal; thrust; mass; xCg; airspeed]'
      '[F_B, M_B, aux] = afs_aero(P, x, delta, wind, t);'});
 mlfcn([sys '/6DOF Equations of Motion'], ...
     {'function [xdot, onRail] = fcn(x, F_B, M_B, t, P)'

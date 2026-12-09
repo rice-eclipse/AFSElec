@@ -1,9 +1,10 @@
-function fig = afs_plot_results(R, P, OR)
+function fig = afs_plot_results(R, P, ref)
 %AFS_PLOT_RESULTS Compare flights unpacked by afs_unpack.
 %   R(1) is drawn as the primary (active) case, the rest as dashed references.
-%   Pass the struct from afs_import_ork as OR to overlay OpenRocket's altitude.
+%   ref (optional): a reference altitude to overlay, struct with name, t (s since
+%   ignition) and alt (m), e.g. a real flight's barometric altitude.
 if nargin < 3
-    OR = [];
+    ref = [];
 end
 r2d = 180/pi;
 fig = figure('Name', 'AFS fin-tab flight', 'Color', 'w', 'Position', [80 60 1300 820]);
@@ -23,10 +24,8 @@ ax = nexttile(tl); hold(ax, 'on'); grid(ax, 'on');
 for k = 1:numel(R)
     plot(ax, R(k).t, R(k).alt, sty{k}, 'LineWidth', 1.2, 'DisplayName', R(k).name);
 end
-if ~isempty(OR)
-    D = OR.sim.data;
-    keep = D.Time <= R(1).t(end) + 0.5;
-    plot(ax, D.Time(keep), D.Altitude(keep), 'k:', 'LineWidth', 1.5, 'DisplayName', 'OpenRocket');
+if ~isempty(ref)
+    plot(ax, ref.t, ref.alt, 'k:', 'LineWidth', 1.5, 'DisplayName', ref.name);
 end
 ylim(ax, [0 inf]);
 yyaxis(ax, 'right');
