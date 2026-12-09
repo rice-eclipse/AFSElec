@@ -391,22 +391,39 @@ constexpr uint32_t ROLL_TEST_ABORT_HOLD_MS  = 50;       // ... for this long (a 
 // Roll control (roll_control.h): holds the rocket's roll angle at 0 = its orientation on the pad,
 // with the fin tabs (every servo in ROLL_TEST_SERVOS gets the same angle). Roll angle = the
 // bias-corrected roll gyro integrated from launch. Control law, ROLL_CTRL_HZ times a second:
-//     e     = wrap(roll_cmd - roll)                     (shortest way, -180..180 deg)
-//     p_cmd = d(roll_cmd)/dt + KP*e                     (wanted roll rate, deg/s, limited to RATE_MAX)
+//     roll_cmd moves toward the target at <= CMD_SLEW_DPS, speeding up/braking at <= CMD_ACCEL_DPS2
+//     p     = mean measured roll rate since the last update
 //     kv    = ROLL_FIT_RATE_PER_DEG_PER_MPS * V         (roll rate per degree of tab at this speed)
+//     a     = ROLL_FIT_B_P * qbar / V                   (1/tau: how fast the roll rate follows the tab)
+//     roll', p' = roll, p predicted PREDICT_MS ahead    (the tab commands still in the servo path, run
+//                 through dp/dt = a*(kv*(tab - ROLL_FIT_TRIM_DEG) - p))
+//     e     = wrap(roll_cmd - roll')                    (shortest way, -180..180 deg)
+//     p_cmd = d(roll_cmd)/dt + RATE_TAU_S*d2(roll_cmd)/dt2 + KP*e   (wanted roll rate, limited to RATE_MAX)
+//     G     = 1/(a*RATE_TAU_S) - 1, within 0..RATE_GAIN_MAX         (roll-rate feedback gain)
 //     I    += KI*e*dt / kv                              (integral, in tab degrees, limited to I_MAX)
-//     tab   = p_cmd/kv + ROLL_FIT_TRIM_DEG + I          (limited to DEF_MAX)
+//     tab   = (p_cmd + G*(p_cmd - p'))/kv + ROLL_FIT_TRIM_DEG + I  (limited to DEF_MAX)
+// The measured roll rate lags the tab by tau (~0.25 s at burnout, ~1 s near apogee on Flight 2,
+// plus ~40 ms of servo delay); the rate feedback makes it follow in RATE_TAU_S at every speed, and
+// the prediction takes the servo delay out of the loop.
+// Tuned in the 6DOF with the firmware code (AFS_Matlab/FinTabSim, calibrated to Flight 2): hold 0
+// ~1.2 deg RMS; each 90 deg move of the program overshoots ~3 deg (~10 without the move shaping and
+// the prediction). Hold 0 stays within ~4 deg, nothing aborts, with the tabs 0.5-2x, the roll
+// damping 0.5-2x or the inertia 2x of the fit, or the servo delay 25-70 ms.
 // The 1/V schedule comes straight from the fitted roll response (roll_params.h), so the same gains
 // work at every speed. roll_cmd moves toward its target at no more than CMD_SLEW_DPS.
 // ROLL_CTRL_ENABLE is at the top of this file. Needs a measured roll_params.h (ROLL_FIT_MEASURED),
 // because the prior doesn't know which way a positive tab rolls the rocket.
 constexpr bool     ROLL_CTRL_ALLOW_PRIOR      = false;   // bench only: allow building with the unmeasured prior
 constexpr uint32_t ROLL_CTRL_HZ               = 100;     // control updates per second (servo frames are 50 Hz)
-constexpr float    ROLL_CTRL_KP               = 10.0f;   // 1/s: deg/s of roll rate per deg of roll error
-constexpr float    ROLL_CTRL_KI               = 8.0f;    // 1/s^2 (6DOF: stable with the fit 2x off either way)
+constexpr float    ROLL_CTRL_KP               = 8.0f;    // 1/s: deg/s of roll rate per deg of roll error
+constexpr float    ROLL_CTRL_KI               = 1.0f;    // 1/s^2
+constexpr float    ROLL_CTRL_RATE_TAU_S       = 0.10f;   // s: roll-rate response the rate feedback aims for (0 = no rate feedback)
+constexpr float    ROLL_CTRL_RATE_GAIN_MAX    = 10.0f;   // limit of the rate feedback gain G (low speed: tau is long)
 constexpr float    ROLL_CTRL_I_MAX_DEG        = 2.0f;    // integral term limit, deg of tab
 constexpr float    ROLL_CTRL_RATE_MAX_DPS     = 200.0f;  // wanted roll rate limit
 constexpr float    ROLL_CTRL_CMD_SLEW_DPS     = 180.0f;  // roll command moves toward its target at most this fast
+constexpr float    ROLL_CTRL_CMD_ACCEL_DPS2   = 720.0f;  // ... and speeds up / brakes at most this hard, deg/s^2 (0 = off)
+constexpr float    ROLL_CTRL_PREDICT_MS       = ROLL_FIT_SERVO_DELAY_MS;   // servo delay predicted across, ms (0 = off)
 constexpr float    ROLL_CTRL_DEF_MAX_DEG      = 10.0f;   // tab angle limit (inside SERVO_LIMIT_DEG)
 constexpr float    ROLL_CTRL_SPEED_FLOOR_MPS  = 15.0f;   // speed used in the 1/V schedule never goes below this
 constexpr float    ROLL_CTRL_QBAR_MIN_PA      = 150.0f;  // below this dynamic pressure (~16 m/s) the tabs are centered

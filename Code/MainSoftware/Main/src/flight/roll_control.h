@@ -4,18 +4,34 @@
  *
  * Roll angle: the bias-corrected roll gyro integrated from launch (0 = how the rocket stood on the
  * pad; it can't turn on the rail). Every update() call integrates it, so call it on every IMU sample.
+ * It is computed here, not taken from the EKF: the caller passes (raw gyro - EKF gyro bias) along
+ * the rocket axis, and the EKF's own attitude (rocketAngles().roll) is not used.
  *
  * Control law, every 1/ROLL_CTRL_HZ s while active (settings in config.h, "Roll control"):
- *     e     = wrap(roll_cmd - roll)                          shortest way, -180..180 deg
- *     p_cmd = d(roll_cmd)/dt + KP*e                          wanted roll rate, deg/s
+ *     roll_cmd moves toward the target at <= CMD_SLEW_DPS, speeding up / braking at <= CMD_ACCEL_DPS2
+ *     p     = (roll - roll at the last update) / dt          measured roll rate (mean gyro rate)
+ *     roll', p' = roll and p predicted PREDICT_MS ahead     (the tab commands still in the servo
+ *                 path, run through the fitted roll response: dp/dt = a*(kv*(tab - TRIM) - p),
+ *                 a = B_P*qbar/V)
+ *     e     = wrap(roll_cmd - roll')                         shortest way, -180..180 deg
+ *     p_cmd = d(roll_cmd)/dt + RATE_TAU_S*d2(roll_cmd)/dt2 + KP*e    wanted roll rate, deg/s
  *     kv    = RATE_PER_DEG_PER_MPS * V                       roll rate per degree of tab now
+ *     tau   = V / (B_P * qbar)                               how fast the roll rate follows the tab
+ *     G     = tau/RATE_TAU_S - 1, within 0..RATE_GAIN_MAX     roll-rate feedback gain
  *     I    += KI*e*dt / kv                                   integral, in tab degrees
- *     tab   = p_cmd/kv + TRIM_DEG + I                        deg, same on every tab
- * Why this works: the fins damp roll so strongly that a held tab angle gives a steady roll rate of
- * RATE_PER_DEG_PER_MPS * V per degree within ~0.02-0.25 s (roll_params.h, from the roll test). So
- * the tab angle sets the roll rate, and the 1/V factor makes the loop behave the same at any speed.
- * The integral (in tab degrees, like the trim, so it stays right as the speed changes) removes what
- * the trim misses (fin cant, the motor's spin).
+ *     tab   = (p_cmd + G*(p_cmd - p'))/kv + TRIM_DEG + I     deg, same on every tab
+ * Why: a held tab angle gives a steady roll rate of RATE_PER_DEG_PER_MPS * V per degree
+ * (roll_params.h, from the roll test), so p_cmd/kv alone asks for the right rate, and the 1/V
+ * factor keeps that right at any speed. But the roll rate only gets there with the time constant
+ * tau, which the roll test measured too (B_P): ~0.25 s at burnout, ~1 s near apogee, plus the
+ * ~40 ms servo delay. The rate feedback speeds that up to RATE_TAU_S at every speed, so the angle
+ * loop (KP) sees the same fast, well-damped roll rate response throughout the flight. The
+ * prediction takes the servo delay out of the loop: it controls the roll as it will be when this
+ * command reaches the fins, from the commands already on their way. The command shaping asks only
+ * for moves the tabs can fly (smooth speed-up and braking), and feeds the command's rate and
+ * acceleration forward, so programmed moves are followed rather than chased. The integral (in tab
+ * degrees, like the trim, so it stays right as the speed changes) removes what the trim misses
+ * (fin cant, the motor's spin).
  *
  * Active: from ROLL_CTRL_START_MS after launch (or from burnout if !ROLL_CTRL_IN_BOOST) while the
  * dynamic pressure is at least ROLL_CTRL_QBAR_MIN_PA; tabs centered otherwise. Done (centered for
@@ -42,10 +58,15 @@ public:
     struct Params {
         float ratePerDegPerMps;   // steady roll rate per deg of tab per m/s (signed: sets the direction)
         float trimDeg;            // tab angle that cancels the built-in roll
+        float rollDampBP;         // roll damping B_P (roll_params.h), m^2/kg: tau = V/(B_P*qbar); 0 = no rate feedback
         float kp, ki;             // 1/s, 1/s^2
+        float rateTauS;           // roll-rate response wanted from the rate feedback, s (0 = no rate feedback)
+        float rateGainMax;        // limit of the rate feedback gain G
         float iMaxDeg;            // limit of the integral term, deg of tab
         float rateMaxDps;         // limit of the wanted roll rate, deg/s
         float cmdSlewDps;         // roll command slew limit, deg/s
+        float cmdAccelDps2;       // roll command acceleration limit, deg/s^2 (0 = jump to the slew rate)
+        float predictMs;          // servo delay to predict across, ms (0 = no prediction)
         float defMaxDeg;          // tab angle limit, deg
         float speedFloorMps;      // lowest speed used in the 1/V schedule
         float qbarMinPa;          // below this the tabs are centered
@@ -79,6 +100,8 @@ public:
     float rollDeg() const { return roll_; }          // integrated roll angle since launch, deg (not wrapped)
     float rollCmdDeg() const { return cmd_; }        // current (slewed) roll command, deg
     float rateCmdDps() const { return rateCmd_; }    // wanted roll rate, deg/s
+    float rateGain() const { return rateGain_; }      // roll-rate feedback gain G now
+    float rollPredDeg() const { return rollPred_; }   // roll angle predicted one servo delay ahead, deg
     const Params& params() const { return p_; }
 
     /** Roll program table (ROLL_PROGRAM_T_MS / _DEG) at a time after launch, deg (used if params().program). */
@@ -93,6 +116,12 @@ private:
     uint64_t launchUs_ = 0, lastUs_ = 0, lastCtrlUs_ = 0, overSinceUs_ = 0;
     bool over_ = false;
     float roll_ = 0.0f, cmd_ = 0.0f, integ_ = 0.0f, rateCmd_ = 0.0f, deflection_ = 0.0f;
+    float rollAtCtrl_ = 0.0f, rateGain_ = 0.0f;   // roll angle at the last control update; feedback gain
+    float cmdRate_ = 0.0f;                         // the roll command's own rate, deg/s
+    float rollPred_ = 0.0f, ratePred_ = 0.0f;      // predicted roll angle / rate one servo delay ahead
+    static constexpr int kHist = 16;               // tab commands remembered for the prediction (160 ms)
+    float hist_[kHist] = {};                       // recent tab commands (deg), hist_[histHead_-1] = newest
+    int histHead_ = 0;
 };
 
 const char* rollControlStatusName(RollControl::Status s);
