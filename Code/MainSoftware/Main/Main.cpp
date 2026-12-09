@@ -15,19 +15,33 @@
  *      still for NAV_ALIGN_MS first), and this task logs its state to flights/nav_NNN.csv.
  *
  * Files:
- *   config.h            every tunable setting (tests, rates, durations, board geometry, task layout)
- *   src/devices.h/.cpp  the sensor and SD card objects
- *   src/shared.h/.cpp   data passed between tasks (Sample, NavRow, RunStats, queues, events)
- *   src/boot.h/.cpp     startup tests, sensor setup, log file creation
- *   src/servo.h/.cpp    servo PWM outputs and the startup sweep task
- *   src/servo_tune.h/.cpp  serial console to set each servo's pulse width by hand
- *   src/serial_in.h/.cpp   serial (UART0) input, read a line at a time
- *   src/leds.h/.cpp     indicator LEDs on GPIO 0-3 (not driven while the RFM95W radio is enabled)
- *   src/flight_state.h/.cpp  flight state machine (LAUNCHPAD ... LANDED)
- *   src/roll_test.h/.cpp     in-flight roll test (fin tab doublets during coast)
- *   src/telemetry.h/.cpp   RFM95W radio downlink of the EKF state during navigation
- *   src/loop.h/.cpp     speed test (sensor/logger tasks, report) and navigation (nav task, logger)
- *   sim/                replays a flight's nav CSV on the PC with different settings
+ *   config.h                 every tunable setting (tests, rates, durations, board geometry, task layout)
+ *   src/system/
+ *     devices.h/.cpp         the sensor and SD card objects
+ *     shared.h/.cpp          data passed between tasks (Sample, NavRow, RunStats, queues, events)
+ *     boot.h/.cpp            startup tests, sensor setup, log file creation
+ *     aux_sensors.h/.cpp     TMP117 / INA219 reads on core 1
+ *     serial_in.h/.cpp       serial (UART0) input, read a line at a time
+ *     leds.h/.cpp            indicator LEDs on GPIO 0-3 (not driven while the RFM95W radio is enabled)
+ *   src/speed_test/
+ *     speed_test.h/.cpp      sensor/logger speed test tasks and the report
+ *     speed_test_nav.h/.cpp  the navigation calculations inside the speed test (RUN_SPEED_TEST_NAV)
+ *   src/nav/
+ *     loop.h/.cpp            the flight loop: nav task (EKF, state machine, roll control) on core 0
+ *     nav_logger.h/.cpp      navigation logger on core 1 (SD rows, calibration file, status lines)
+ *     telemetry.h/.cpp       RFM95W radio downlink of the EKF state during navigation
+ *   src/flight/
+ *     flight_state.h/.cpp    flight state machine (LAUNCHPAD ... LANDED)
+ *     roll_test.h/.cpp       in-flight roll test (fin tab doublets during coast)
+ *     roll_control.h/.cpp    roll hold controller
+ *     pad_indicator.h/.cpp   ready signals on the fin tabs
+ *   src/servo/
+ *     servo.h/.cpp           servo PWM outputs and the startup sweep task
+ *     servo_tune.h/.cpp      serial console to set each servo's pulse width by hand
+ *   src/mag_cal/
+ *     mag_cal.h/.cpp         magnetometer hard/soft-iron calibration routine
+ *     mag_fit.h/.cpp         its least-squares sphere/ellipsoid fit
+ *   sim/                     replays a flight's nav CSV on the PC with different settings
  */
 #include <stdio.h>
 #include "pico/stdlib.h"
@@ -37,7 +51,9 @@
 #include "devices.h"
 #include "shared.h"
 #include "boot.h"
+#include "speed_test.h"
 #include "loop.h"
+#include "nav_logger.h"
 #include "servo.h"
 #include "servo_tune.h"
 #include "leds.h"
@@ -71,25 +87,8 @@ static void bootTask(void*)
     }
 
     // 3. Speed test: sensors on core 0, SD logging on core 1, until both are done, then the report.
-    //    withNav: core 0 also does the navigation calculations (3b, RUN_SPEED_TEST_NAV)
-    static RunStats firstRun;   // the run without navigation, for the comparison
-    auto speedTest = [](bool withNav) {
-        g_stats = RunStats{};
-        g_sensorsDone = false;
-        g_events.clear(EVT_SENSOR_DONE | EVT_LOGGER_DONE);
-        g_stats.fileOk = openLogFile(g_logName, sizeof g_logName);
-        if (withNav) printf("\nSpeed test with the navigation calculations (nothing is moved)\n");
-        if (g_stats.fileOk) printf("Starting write: %s\n", g_logName);
-        static int navFlag = 1;
-        rtos::spawn(loggerTask, "logger", LOGGER_STACK_WORDS, LOGGER_PRIORITY, withNav ? &navFlag : nullptr, LOGGER_CORE);
-        rtos::spawn(sensorTask, "sensors", withNav ? NAV_STACK_WORDS : SENSOR_STACK_WORDS, SENSOR_PRIORITY,
-                    withNav ? &navFlag : nullptr, SENSOR_CORE);
-        g_events.wait(EVT_SENSOR_DONE | EVT_LOGGER_DONE, /*all*/ true);
-        printRunReport(withNav && RUN_SPEED_TEST ? &firstRun : nullptr);
-        if (!withNav) firstRun = g_stats;
-    };
-    if constexpr (RUN_SPEED_TEST) speedTest(false);
-    if constexpr (RUN_SPEED_TEST_NAV) speedTest(true);
+    //    3b (RUN_SPEED_TEST_NAV): core 0 also does the navigation calculations
+    runSpeedTests();
 
     // 5. Servo sweep: wait for it to finish before navigating
     if constexpr (RUN_SERVO_SWEEP) {

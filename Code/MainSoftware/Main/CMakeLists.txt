@@ -46,21 +46,25 @@ add_compile_options(-O2)
 
 add_executable(Main
         Main.cpp
-        src/boot.cpp
-        src/loop.cpp
-        src/devices.cpp
-        src/shared.cpp
-        src/servo.cpp
-        src/servo_tune.cpp
-        src/roll_test.cpp
-        src/roll_control.cpp
-        src/pad_indicator.cpp
-        src/mag_cal.cpp
-        src/mag_fit.cpp
-        src/serial_in.cpp
-        src/leds.cpp
-        src/flight_state.cpp
-        src/telemetry.cpp
+        src/system/boot.cpp
+        src/system/devices.cpp
+        src/system/shared.cpp
+        src/system/aux_sensors.cpp
+        src/system/serial_in.cpp
+        src/system/leds.cpp
+        src/speed_test/speed_test.cpp
+        src/speed_test/speed_test_nav.cpp
+        src/nav/loop.cpp
+        src/nav/nav_logger.cpp
+        src/nav/telemetry.cpp
+        src/flight/flight_state.cpp
+        src/flight/roll_test.cpp
+        src/flight/roll_control.cpp
+        src/flight/pad_indicator.cpp
+        src/servo/servo.cpp
+        src/servo/servo_tune.cpp
+        src/mag_cal/mag_cal.cpp
+        src/mag_cal/mag_fit.cpp
         )
 
 # Run from RAM: the whole program is copied from flash at boot. From flash, both cores share a 16 kB
@@ -85,7 +89,12 @@ target_link_libraries(Main
 # Add the standard include files to the build
 target_include_directories(Main PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}
-        ${CMAKE_CURRENT_LIST_DIR}/src
+        ${CMAKE_CURRENT_LIST_DIR}/src/system
+        ${CMAKE_CURRENT_LIST_DIR}/src/speed_test
+        ${CMAKE_CURRENT_LIST_DIR}/src/nav
+        ${CMAKE_CURRENT_LIST_DIR}/src/flight
+        ${CMAKE_CURRENT_LIST_DIR}/src/servo
+        ${CMAKE_CURRENT_LIST_DIR}/src/mag_cal
         ${CMAKE_CURRENT_LIST_DIR}/include
 )
 

@@ -64,17 +64,19 @@ The steps run in order (see `Main.cpp`); each can be switched in `config.h`:
 | `config.h` | **Every setting**: boot steps, sensor rates, flight-state thresholds, pad hold, roll test, roll control, servos, logging, tasks and stacks. Each setting is commented. |
 | `roll_params.h` | The measured roll response of the fin tabs, written by `AFS_Matlab/FinTabSim/afs_fit_roll_test.m` or the CSV Viewer's Roll / tab fit. **Now measured** from Flight 2's roll test (`ROLL_FIT_MEASURED = true`): 2.61 °/s of roll per degree of tab per m/s, R² 0.98, so `ROLL_CTRL_ENABLE` can be built. Refit after each roll-test flight. |
 | `Main.cpp` | The boot sequence. |
-| `src/loop.cpp` | The speed test, the navigation task (core 0) and the navigation logger (core 1). |
-| `src/boot.cpp` | Startup tests, sensor setup, log files. |
-| `src/flight_state.*` | Flight state machine and event detection. |
-| `src/roll_test.*` | In-flight roll test (tab doublets during coast, scheduled by speed, with an abort). |
-| `src/roll_control.*` | Roll hold: rate command, 1/V gain schedule, integral in tab degrees, optional roll program. |
-| `src/pad_indicator.*` | The ready signals on the fin tabs. |
-| `src/mag_cal.*`, `src/mag_fit.*` | Magnetometer calibration routine and its least-squares sphere/ellipsoid fit. |
-| `src/servo*.*` | Servo PWM, startup sweep, serial tuning console. |
-| `src/telemetry.*` | RFM95W downlink. |
-| `src/shared.*` | Data passed between tasks (queues, rows, stats). |
-| `src/devices.*`, `src/leds.*`, `src/serial_in.*` | Sensor objects, LEDs, serial line input. |
+| `src/nav/loop.cpp` | The flight loop: the navigation task on core 0 (EKF, flight state machine, roll test / roll control, pad hold, leveling). |
+| `src/nav/nav_logger.*` | The navigation logger on core 1: SD rows, `cal/nav_cal.txt`, status lines, `state` command. |
+| `src/nav/telemetry.*` | RFM95W downlink. |
+| `src/speed_test/` | The boot speed test (sensor and logger tasks, report) and its with-navigation variant. |
+| `src/flight/flight_state.*` | Flight state machine and event detection. |
+| `src/flight/roll_test.*` | In-flight roll test (tab doublets during coast, scheduled by speed, with an abort). |
+| `src/flight/roll_control.*` | Roll hold: rate command, 1/V gain schedule, integral in tab degrees, optional roll program. |
+| `src/flight/pad_indicator.*` | The ready signals on the fin tabs. |
+| `src/mag_cal/` | Magnetometer calibration routine and its least-squares sphere/ellipsoid fit. |
+| `src/servo/` | Servo PWM, startup sweep, serial tuning console. |
+| `src/system/boot.*` | Startup tests, sensor setup, log files. |
+| `src/system/shared.*` | Data passed between tasks (queues, rows, stats). |
+| `src/system/` (others) | Sensor objects, TMP117/INA219 poller, LEDs, serial line input. |
 | `include/board_pins.h` | **Every pin** on the Version 2 board. |
 | `boards/` | The custom board definition (`rp2350b_16mb`). |
 | `lib/` | Drivers, SD card, FreeRTOS, the EKF, radio. Each has its own README ([index](lib/README.md)). |

@@ -1,7 +1,6 @@
 /**
- * loop.h - The two runs after the startup tests.
+ * speed_test.h - Sensor / SD logging speed test (RECORD_DURATION_MS), run at boot before navigation.
  *
- * 1. Sensor speed test (RECORD_DURATION_MS):
  *   sensorTask (core 0) polls every sensor as fast as possible and pushes a snapshot into
  *                       g_samples whenever any sensor has new data. Never blocks: if the queue is
  *                       full the snapshot is dropped (and counted).
@@ -9,16 +8,18 @@
  *                       stops once the sensor task is done and the queue is empty.
  *   Both set their bit in g_events when they finish; printRunReport() then prints the rates.
  *
- * 2. Navigation (forever):
- *   startNavigation() opens flights/nav_NNN.csv and starts the nav task on core 0. The nav task
- *   averages the sensors, aligns while the board is still (NAV_ALIGN_MS), then feeds every IMU,
- *   magnetometer and barometer sample to the NavEKF and pushes a NavRow at NAV_LOG_IDLE_HZ on the pad / landed and NAV_LOG_FLIGHT_HZ in flight.
- *   navLoggerLoop() turns the calling task into the logger: it writes the rows and prints a
- *   status line every NAV_STATUS_PERIOD_MS. Neither ever returns.
+ * With navigation (RUN_SPEED_TEST_NAV) the sensor task also runs the navigation calculations on
+ * every snapshot (speed_test_nav.cpp), to measure how much of core 0 they take.
  */
 #pragma once
 
 struct RunStats;
+
+/**
+ * Runs the enabled speed tests (RUN_SPEED_TEST, then RUN_SPEED_TEST_NAV) and prints their reports.
+ * Call from the boot task; returns when both runs are done.
+ */
+void runSpeedTests();
 
 /** arg: nullptr = sensors and logging only; non-null = also the navigation calculations (RUN_SPEED_TEST_NAV). */
 void sensorTask(void* arg);
@@ -30,9 +31,3 @@ void loggerTask(void* arg);
  * `first` (the run without it) is shown next to each rate.
  */
 void printRunReport(const RunStats* first = nullptr);
-
-/** Opens the navigation log and starts the nav task on core 0. Returns false if there is no log. */
-bool startNavigation();
-
-/** Writes navigation rows to the SD card forever (call from the task that should do the logging). */
-[[noreturn]] void navLoggerLoop();

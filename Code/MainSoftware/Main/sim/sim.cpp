@@ -215,7 +215,7 @@ static void servoCenterAll() { for (int i = 0; i < SERVO_COUNT; i++) servoWriteU
 static void servoReleaseAll() { for (int i = 0; i < SERVO_COUNT; i++) s_pulseUs[i] = 0; }
 
 // ============================================================================
-// Output (same columns and number formats as writeNavHeader() / writeNavRow() in loop.cpp)
+// Output (same columns and number formats as writeNavHeader() / writeNavRow() in nav_logger.cpp)
 // ============================================================================
 static FILE* out;
 static bool firstField = true;

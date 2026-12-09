@@ -28,7 +28,7 @@ the C++ workload.
 
 The simulator compiles the firmware's own `NavEKF.cpp`, `flight_state.cpp`, `roll_test.cpp` and
 `roll_control.cpp` (with the firmware's `roll_params.h`), so it behaves exactly like the board.
-`sim.cpp` copies the nav loop from `navTask()` in `src/loop.cpp`. If you change that loop, make the
+`sim.cpp` copies the nav loop from `navTask()` in `src/nav/loop.cpp`. If you change that loop, make the
 same change in `sim.cpp`.
 
 A replay can't show the effect of the tabs: the logged roll doesn't respond to them. To fly the roll
