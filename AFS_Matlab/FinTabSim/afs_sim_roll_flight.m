@@ -10,15 +10,17 @@ function S = afs_sim_roll_flight(mode, opts)
 %
 %   S = AFS_SIM_ROLL_FLIGHT(mode, opts) with any of these fields:
 %     truth        struct: the "real" rocket, if it differs from afs_params():
-%                    tauTab      tab effectiveness (afs_params: 0.30)
+%                    tauTab      tab effectiveness (afs_params: from roll_params.h)
 %                    Ixx         roll inertia, kg m^2 (afs_params: 1.45e-3 .. 1.55e-3)
 %                    tabSign     +1 / -1: which way a positive servo angle moves the tabs
-%                    finCantDeg  1x4 fin misalignment, deg (afs_params: [0.10 0.15 0.05 0.12])
+%                    finCantDeg  1x4 fin misalignment, deg (afs_params: from roll_params.h)
+%                    rollDampScale  fin roll damping / strip theory (afs_params: from roll_params.h)
+%                    servoDelayMs   total servo delay, command to tab, ms (afs_params: from roll_params.h)
 %                    motorSpinDps  extra roll torque during the burn, as a steady spin rate at
 %                                  burnout speed, deg/s (0 = none)
 %     ctrl         struct: RollControl::Params overrides (e.g. ratePerDegPerMps, trimDeg, kp, ki, program)
-%     burnoutSpeed m/s: the thrust curve is scaled so the burnout speed matches (default 83, the
-%                  real flight; [] = OpenRocket's thrust as is)
+%     burnoutSpeed m/s: scale the thrust curve so the burnout speed matches this ([] = default:
+%                  afs_params' thrust as is, which is already calibrated to Flight 2)
 %     csv          path: also write the flight as a nav_NNN.csv-style log ('' = no file)
 %     gyroNoiseDps 1-sigma noise of each 1 kHz roll-rate sample (default 0.3)
 %     gyroBiasDps  residual roll-gyro bias (default 0.2)
@@ -26,6 +28,9 @@ function S = afs_sim_roll_flight(mode, opts)
 %     gusts        true (default): wind gusts as in the Simulink model
 %     seed         random seed (default 1)
 %     verbose      true (default): print a summary
+%
+%   The servo path: 1 us pulse steps latched once per 50 Hz frame, deadband, then a pure delay and a
+%   first-order lag + slew, so frame + delay + lag = the servo delay in roll_params.h.
 %
 %   S has time histories (t, tabCmdDeg, tabDeg [actual], rollRateDps, rollDeg [true], ...),
 %   S.truth (the true roll-response constants, for comparing with afs_fit_roll_test) and a summary.
@@ -53,6 +58,9 @@ afs_fw_mex('reset', o.ctrl);
 x = P.x0; t = -o.tPad;
 delta = zeros(P.geo.nFins, 1);
 pulseTarget = fw.servoCenterUs; servoDeg = 0; nextFrame = t;
+% Pure delay after the frame latch: the frame itself already adds half a frame on average
+nDelay = round(max(P.servo.delay - 0.5/fw.servoPwmHz, 0)/o.dt);
+delayBuf = zeros(nDelay + 1, 1); iBuf = 1;
 gust = zeros(3, 1);
 rollTrue = 0;
 
@@ -95,7 +103,9 @@ while t < o.tMax
             pulseTarget = pulse;
         end
     end
-    targetDeg = (pulseTarget - fw.servoCenterUs)/fw.servoUsPerDeg;
+    delayBuf(iBuf) = (pulseTarget - fw.servoCenterUs)/fw.servoUsPerDeg;
+    iBuf = mod(iBuf, nDelay + 1) + 1;
+    targetDeg = delayBuf(iBuf);               % the value latched nDelay steps ago
     rateLim = rad2deg(P.servo.rateMax);
     servoDeg = servoDeg + max(min((targetDeg - servoDeg)/P.servo.tau, rateLim), -rateLim)*dt;
     delta(:) = tabSign*deg2rad(servoDeg);
@@ -151,7 +161,7 @@ end
 
 %% ======================================================================
 function o = defaults(opts)
-o = struct('truth', struct(), 'ctrl', struct(), 'burnoutSpeed', 83, 'csv', '', 'dt', 1e-3, ...
+o = struct('truth', struct(), 'ctrl', struct(), 'burnoutSpeed', [], 'csv', '', 'dt', 1e-3, ...
     'gyroNoiseDps', 0.3, 'gyroBiasDps', 0.2, 'servoDeadbandUs', 2, 'gusts', true, 'seed', 1, ...
     'verbose', true, 'logHz', 300, 'tPad', 0.5, 'tAfterApogee', 0.5, 'tMax', 20);
 f = fieldnames(opts);
@@ -177,6 +187,12 @@ end
 if isfield(T, 'finCantDeg')
     P.aero.finCant = deg2rad(T.finCantDeg(:).');
 end
+if isfield(T, 'rollDampScale')
+    P.aero.rollDampScale = T.rollDampScale;
+end
+if isfield(T, 'servoDelayMs')
+    P.servo.delay = max(T.servoDelayMs*1e-3 - P.servo.tau, 0);
+end
 end
 
 function xdot = deriv(P, x, delta, wind, t, spinM)
@@ -190,7 +206,7 @@ function M = spin_moment(P, spinDps)
 % Roll torque that alone would spin the rocket at spinDps at burnout-like speed (V ~ 80 m/s, sea level)
 if spinDps == 0, M = 0; return; end
 V = 80; rho = 1.2; qbar = 0.5*rho*V^2;
-damp = P.geo.nFins*qbar*P.geo.Sref*P.aero.CNaFin*P.geo.rFin^2/V;   % N m per rad/s
+damp = P.aero.rollDampScale*P.geo.nFins*qbar*P.geo.Sref*P.aero.CNaFin*P.geo.rFin^2/V;   % N m per rad/s
 M = damp*deg2rad(spinDps);
 end
 
@@ -216,11 +232,11 @@ function T = truth_constants(P, tabSign)
 n = P.geo.nFins; S = P.geo.Sref; r = P.geo.rFin; I = P.mass.IxxEmpty;
 kc = 1/sqrt(1 - 0.15^2);                          % compressibility factor at a typical coast Mach
 T.bDelta = tabSign*n*S*r*P.aero.CNdTab*kc/I;      % (deg/s^2) per (deg*Pa)  (= rad/rad)
-T.bP     = n*S*r^2*P.aero.CNaFin*kc/I;            % m^2/kg
+T.bP     = P.aero.rollDampScale*n*S*r^2*P.aero.CNaFin*kc/I;   % m^2/kg
 T.b0     = rad2deg(S*r*P.aero.CNaFin*kc*sum(P.aero.finCant)/I);   % (deg/s^2)/Pa
 T.ratePerDegPerMps = T.bDelta/T.bP;
 T.trimDeg = -T.b0/T.bDelta;
-T.tauTab = P.aero.tauTab; T.Ixx = I; T.tabSign = tabSign;
+T.tauTab = P.aero.tauTab; T.Ixx = I; T.tabSign = tabSign; T.rollDampScale = P.aero.rollDampScale;
 end
 
 function a = wrap180(a)

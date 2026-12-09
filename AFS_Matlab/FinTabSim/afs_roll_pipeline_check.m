@@ -12,8 +12,13 @@ function out = afs_roll_pipeline_check(truth, opts)
 %   AFS_ROLL_PIPELINE_CHECK(truth) uses another "real" rocket (fields as in afs_sim_roll_flight;
 %   struct() = the afs_params() rocket). AFS_ROLL_PIPELINE_CHECK(truth, opts): opts.plot (true).
 if nargin < 1 || isempty(truth)
-    truth = struct('tauTab', 0.15, 'Ixx', 2.2e-3, 'tabSign', -1, 'finCantDeg', [0.2 -0.1 0.25 0.05], ...
-                   'motorSpinDps', 50);
+    % Relative to the measured rocket in afs_params (roll_params.h): tabs 40% weaker, 45% more
+    % inertia, servo reversed, fin cant and motor spin added. The measured fin roll damping is weak,
+    % so the cant is small: 0.02 deg in total needs ~0.3 deg of tab trim and alone spins the rocket
+    % at ~40 deg/s at burnout (0.4 deg would spin it past the roll test's abort rate).
+    P0 = afs_params();
+    truth = struct('tauTab', 0.6*P0.aero.tauTab, 'Ixx', 2.2e-3, 'tabSign', -1, ...
+                   'finCantDeg', [0.008 -0.004 0.01 0.006], 'motorSpinDps', 50);
 end
 if nargin < 2, opts = struct(); end
 doPlot = ~isfield(opts, 'plot') || opts.plot;
@@ -24,7 +29,7 @@ fprintf('=== 1. Roll-test flight ===\n');
 St = afs_sim_roll_flight('test', struct('truth', truth, 'csv', csv));
 fprintf('=== 2. Fit ===\n');
 R = afs_fit_roll_test(csv, struct('header', hdr, 'plot', doPlot, 'truth', St.truth));
-fit = struct('ratePerDegPerMps', R.ratePerDegPerMps, 'trimDeg', R.trimDeg);
+fit = struct('ratePerDegPerMps', R.ratePerDegPerMps, 'trimDeg', R.trimDeg, 'rollDampBP', R.bP);
 
 fprintf('=== 3. Roll control with the fitted values (gains from config.h) ===\n');
 Sh = afs_sim_roll_flight('control', struct('truth', truth, 'ctrl', fit));

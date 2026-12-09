@@ -26,7 +26,8 @@ function R = afs_fit_roll_test(csvFile, opts)
 %      steady roll rate in each tab step / (V * tab) (should equal bDelta/bP).
 %
 %   R.ratePerDegPerMps = bDelta/bP is what the controller uses: the steady roll rate per degree of
-%   tab per m/s. R.sim has the values to put back into afs_params.m (tauTab, Ixx, fin cant).
+%   tab per m/s. R.sim has the sim values this implies (afs_roll_fit_to_sim); afs_params reads
+%   them from roll_params.h automatically.
 if nargin < 2, opts = struct(); end
 here = fileparts(mfilename('fullpath'));
 o = struct('header', fullfile(here, '..', '..', 'Code', 'MainSoftware', 'Main', 'roll_params.h'), ...
@@ -138,15 +139,11 @@ end
 R.steadyRate = array2table(Kss, 'VariableNames', {'speed_mps', 'rate_per_deg_per_mps'});
 R.nDoublets = height(R.doublets);
 
-%% Back to the sim's physical parameters (afs_params.m)
-P = afs_params();
-mach = mean(vertcat(G.V))/340;
-kc = 1/sqrt(1 - min(mach, 0.9)^2);
-n = P.geo.nFins; S = P.geo.Sref; r = P.geo.rFin;
-R.sim.tauTab = abs(R.ratePerDegPerMps)*r;
-R.sim.Ixx = n*S*r^2*P.aero.CNaFin*kc/R.bP;
-R.sim.finCantSumDeg = rad2deg(deg2rad(R.b0)*R.sim.Ixx/(S*r*P.aero.CNaFin*kc));
-R.sim.tabSign = sign(R.bDelta);
+%% Back to the sim's physical parameters (afs_params reads them from roll_params.h)
+P = afs_params([], '');                    % vehicle only, without the current roll_params.h
+R.meanSpeed = mean(vertcat(G.V));
+R.sim = afs_roll_fit_to_sim(P, R);
+R.sim.finCantSumDeg = rad2deg(sum(R.sim.finCantRad));
 
 %% Report
 fprintf('\nRoll-test fit: %s\n', csvFile);
@@ -171,8 +168,9 @@ fprintf('  => a held tab of 1 deg rolls the rocket at %.0f deg/s at 80 m/s, %.0f
     abs(R.ratePerDegPerMps)*80, abs(R.ratePerDegPerMps)*30);
 dirs = {'negative', 'positive'};
 fprintf('  => positive tab_deg gives %s roll_rate_dps\n', dirs{(R.bDelta > 0) + 1});
-fprintf('  sim (afs_params.m): tauTab %.3f, Ixx %.3g kg m^2, fin cant sum %.2f deg, tab sign %+d\n', ...
-    R.sim.tauTab, R.sim.Ixx, R.sim.finCantSumDeg, R.sim.tabSign);
+fprintf(['  sim (afs_params reads roll_params.h): tauTab %.3f, roll damping %.2f x strip theory, ' ...
+    'fin cant sum %.4f deg, tab sign %+d (Ixx %.3g kg m^2 assumed)\n'], ...
+    R.sim.tauTab, R.sim.rollDampScale, R.sim.finCantSumDeg, R.sim.tabSign, R.sim.Ixx);
 if R.r2Rate < 0.8 || R.nDoublets < 2
     warning('afs_fit_roll_test:weak', 'Weak fit (%.0f%% of the roll rate explained, %d doublets). Check the plots before flying the controller.', ...
         100*R.r2Rate, R.nDoublets);

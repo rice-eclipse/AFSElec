@@ -1,17 +1,30 @@
-function P = afs_params(orkFile)
+function P = afs_params(orkFile, rollParamsFile, flightCal)
 %AFS_PARAMS Parameters for the fin-tab controlled rocket simulation.
 %   P = AFS_PARAMS() builds the parameter struct for AFS_FinTabSim from the
-%   OpenRocket design AFS_rocket.ork next to this file.
+%   OpenRocket design AFS_rocket.ork next to this file and the measured roll
+%   response in the firmware's roll_params.h.
 %   P = AFS_PARAMS(orkFile) uses another .ork file.
+%   P = AFS_PARAMS(orkFile, rollParamsFile) also another roll_params.h
+%   ('' = ignore it and use the hand-set roll values below).
+%   P = AFS_PARAMS(orkFile, rollParamsFile, flightCal) with a flight calibration struct
+%   (afs_calibrate_flight), [] = none: the plain OpenRocket vehicle. Default: Flight 2 (below).
+%   Pass [] for the first two arguments to keep their defaults.
 %
 %   What comes from OpenRocket (re-save the .ork after running its sim):
 %     geometry, fin planform/position, launch rail and wind settings, thrust
 %     curve, mass/CG/pitch-inertia history, and drag coefficient vs. Mach.
 %     The normal-force slopes and CPs are computed here with Barrowman's
 %     equations from the same geometry; they agree with OpenRocket's CP.
-%   What OpenRocket does not know and is set by hand below:
-%     fin tabs, servos, sensors, controller, build misalignments, roll
-%     inertia (OpenRocket only stores it to 3 decimals).
+%   What comes from roll_params.h (the roll-test fit, when ROLL_FIT_MEASURED):
+%     tab effectiveness, fin roll damping, built-in roll (fin cant) and the
+%     servo delay. See afs_roll_fit_to_sim for the conversion.
+%   What comes from a real flight (FLIGHT2_CAL below, fitted by afs_calibrate_flight):
+%     thrust amplitude and burn duration, drag factor, launch site pressure
+%     altitude and air temperature, rail lean.
+%   What is set by hand below:
+%     servo slew/limits, sensors, controller, thrust misalignment, roll
+%     inertia (OpenRocket only stores it to 3 decimals), and the roll values
+%     used when roll_params.h holds no measurement.
 %
 %   Frames
 %     Inertial : East-North-Up (ENU), origin at the launch pad.
@@ -20,8 +33,14 @@ function P = afs_params(orkFile)
 %   Quaternion q = [w x y z] rotates body vectors into the inertial frame.
 %   All units SI. Stations are measured aft from the nose tip.
 here = fileparts(mfilename('fullpath'));
-if nargin < 1
+if nargin < 1 || isempty(orkFile)
     orkFile = fullfile(here, 'AFS_rocket.ork');
+end
+if nargin < 2 || (isnumeric(rollParamsFile) && isempty(rollParamsFile))
+    rollParamsFile = fullfile(here, '..', '..', 'Code', 'MainSoftware', 'Main', 'roll_params.h');
+end
+if nargin < 3
+    flightCal = FLIGHT2_CAL();
 end
 OR = afs_import_ork(orkFile);
 D  = OR.sim.data;
@@ -38,6 +57,7 @@ P.sim.stopAtApogee = true;
 P.env.g0        = 9.80665;
 P.env.Re        = 6371e3;
 P.env.hSite     = C.siteAlt;
+P.env.dT        = 0;                                    % K, air temperature offset from ISA
 % OpenRocket's wind direction is where the wind comes FROM (0 = North, pi/2 = East)
 P.env.windENU   = -C.windSpeed*[sin(C.windDir); cos(C.windDir); 0];
 P.env.gustTau   = 1.0;                                  % s, gust filter time constant
@@ -80,6 +100,7 @@ P.prop.TTable   = D.Thrust(k).';
 P.prop.TTable(end) = 0;
 P.prop.tBurn    = tB;
 P.prop.misalign = deg2rad([0.10; -0.08]);  % rad, thrust angle about body y and z (build error)
+P.prop.rollTorque = 0;                     % N m, roll torque while the motor burns (flight calibration)
 
 %% Aerodynamics
 P.aero.CNaBody = CNaNose;
@@ -92,17 +113,41 @@ off = D.Time > tB & D.Time < tApo - 0.5;
 P.aero.machTable  = linspace(0, max(D.MachNumber(D.Time < tApo))*1.05, 8);
 P.aero.CAonTable  = bin_fit(D.MachNumber(on),  D.AxialDragCoefficient(on),  P.aero.machTable);
 P.aero.CAoffTable = bin_fit(D.MachNumber(off), D.AxialDragCoefficient(off), P.aero.machTable);
-P.aero.finCant = deg2rad([0.10 0.15 0.05 0.12]) + F.cant; % rad, fin misalignment (build error)
 P.aero.compMax = 1.8;                  % cap on the Prandtl-Glauert style factor
 
-%% Fin tabs (not in OpenRocket; set to the real tab design)
-P.aero.tauTab  = 0.30;                 % tab effectiveness: fraction of the fin's CNa per rad of tab
-P.aero.CNdTab  = P.aero.tauTab*P.aero.CNaFin;
-
 %% Fin-tab servos
-P.servo.tau     = 0.025;               % s, first-order response
 P.servo.rateMax = deg2rad(500);        % rad/s, slew limit (~0.12 s/60 deg)
 P.servo.defMax  = deg2rad(15);         % rad, mechanical deflection limit
+
+%% Roll response: measured (roll_params.h) or hand-set prior
+% Hand-set prior, used when there is no measured roll_params.h
+P.aero.tauTab        = 0.30;           % tab effectiveness: fraction of the fin's CNa per rad of tab
+P.aero.CNdTab        = P.aero.tauTab*P.aero.CNaFin;
+P.aero.rollDampScale = 1;              % fin roll damping / strip theory
+P.aero.finCant       = deg2rad([0.10 0.15 0.05 0.12]) + F.cant;   % rad, fin misalignment
+P.servo.tau          = 0.025;          % s, first-order response
+P.servo.delay        = 0;              % s, pure delay from command to tab
+P.roll.measured      = false;          % true: the values below came from roll_params.h
+P.roll.bDelta = NaN; P.roll.bP = NaN; P.roll.b0 = NaN; P.roll.servoDelayMs = NaN;
+P.roll.ratePerDegPerMps = NaN; P.roll.trimDeg = NaN;
+if ~isempty(rollParamsFile) && isfile(rollParamsFile)
+    RP = afs_read_roll_params(rollParamsFile);
+    if RP.measured
+        Sim = afs_roll_fit_to_sim(P, RP);
+        P.aero.tauTab        = Sim.tauTab;
+        P.aero.CNdTab        = Sim.tabSign*Sim.CNdTab;
+        P.aero.rollDampScale = Sim.rollDampScale;
+        P.aero.finCant       = Sim.finCantRad + F.cant;
+        % The fit lumps the whole servo path into a pure delay (+ lag). Keep a short
+        % first-order response for the slew dynamics and put the rest in the delay.
+        P.servo.tau   = 0.010;
+        P.servo.delay = max(RP.servoDelayMs*1e-3 - P.servo.tau, 0);
+        P.roll.measured = true;
+        P.roll.bDelta = RP.bDelta; P.roll.bP = RP.bP; P.roll.b0 = RP.b0;
+        P.roll.servoDelayMs = RP.servoDelayMs;
+        P.roll.ratePerDegPerMps = RP.ratePerDegPerMps; P.roll.trimDeg = RP.trimDeg;
+    end
+end
 
 %% Sensors (sampled at the controller rate)
 P.sens.Ts        = 0.01;               % s, 100 Hz flight loop
@@ -143,7 +188,29 @@ P.ctrl.Binv = pinv(P.ctrl.B0);
 P.ctrl.targetDir = [0; 0; 1];          % pitch/yaw hold target (ENU): vertical
 
 %% Initial state  x = [r_ENU(3); v_ENU(3); q(4); w_body(3)]
-P.x0 = [0; 0; 0; 0; 0; 0; quat_from_x_axis(P.rail.dir); 0; 0; 0];
+P.x0 = [0; 0; 0; 0; 0; 0; afs_quat_from_x_axis(P.rail.dir); 0; 0; 0];
+
+%% Real-flight calibration (motor, drag, launch conditions)
+if ~isempty(flightCal)
+    P = afs_apply_flight_cal(P, flightCal);
+end
+end
+
+function cal = FLIGHT2_CAL()
+% Flight 2 (Dec 5, 2026), fitted by afs_calibrate_flight on the navsim replay
+% ('Flight Data/AFS Flight 2(Dec 5th)_sim.csv': corrected speed and attitude).
+% Fit: speed RMS 1.8 m/s, baro altitude RMS 3.4 m, apogee 271.2 m (log 271.5 m).
+%   Motor: 194 N s over 0.80 s (OpenRocket's curve: 316 N s over 1.25 s; a 229H255 is
+%   nominally 229 N s, so the real rocket may be heavier than the .ork, which trades off here).
+%   Drag: 0.56 x OpenRocket's, i.e. CD ~0.73 instead of ~1.3 (the .ork's 20 mm fins look wrong).
+%   Site: pad 989.66 mbar -> 198 m pressure altitude; air 31.1 C (baro at power-up).
+%   Rail: 2.6 deg from vertical toward 116 deg (pad hold's measured lean).
+%   Roll under thrust: -0.0033 N m (the rocket rolled at about -28 deg/s during the burn with the
+%   tabs centered; motor swirl or an asymmetry), from the roll rate and the measured roll damping.
+cal = struct('thrustScale', 0.9540, 'timeScale', 0.6424, 'dragScale', 0.5609, ...
+             'hSite', 198.2, 'dT', 17.39, 'railAngleDeg', 2.63, 'railAzimDeg', 116.2, 'tLaunch', 0.035, ...
+             'rollTorqueNm', -0.003298);
+cal.source = 'AFS Flight 2(Dec 5th)_sim.csv';
 end
 
 %% ======================================================================
@@ -192,17 +259,4 @@ for k = 1:numel(edges)
 end
 ok = ~isnan(y);
 y = interp1(edges(ok), y(ok), edges, 'nearest', 'extrap');
-end
-
-function q = quat_from_x_axis(d)
-% Shortest rotation taking body +x to the inertial direction d.
-x = [1; 0; 0];
-axis = cross(x, d);
-s = norm(axis);
-ang = atan2(s, dot(x, d));
-if s < 1e-12
-    q = [cos(ang/2); 0; 0; sin(ang/2)];   % identity, or 180 deg about z if d = -x
-else
-    q = [cos(ang/2); sin(ang/2)*axis/s];
-end
 end

@@ -3,7 +3,7 @@ function [F_B, M_B, aux] = afs_aero(P, x, delta, wind, t)
 %   x     : state [r(3); v(3); q(4); w(3)]
 %   delta : tab deflections (rad), one per fin
 %   wind  : wind velocity, ENU (m/s)
-%   aux   : [alpha; beta; mach; qbar; aoaTotal; thrust; mass; xCg]
+%   aux   : [alpha; beta; mach; qbar; aoaTotal; thrust; mass; xCg; airspeed]
 v = x(4:6); q = x(7:10); w = x(11:13);
 q = q/norm(q);
 C = afs_quat2dcm(q);
@@ -41,10 +41,13 @@ F_B = F_B + Fn;
 M_B = M_B + cross(rN, Fn);
 
 % Each fin: local flow (includes body rotation -> pitch/yaw/roll damping),
-% fin cant (roll disturbance) and the tab deflection (control)
+% fin cant (roll disturbance) and the tab deflection (control).
+% The roll-rate part of the local flow is scaled by rollDampScale: the roll
+% test measured the fin roll damping (roll_params.h, see afs_roll_fit_to_sim).
+wLoc = [P.aero.rollDampScale*w(1); w(2); w(3)];
 for i = 1:P.geo.nFins
     [r, tv] = afs_fin_geometry(P, i, xCg);
-    vLoc = vAirB + cross(w, r);
+    vLoc = vAirB + cross(wLoc, r);
     aLoc = (vLoc.'*tv)/V;                % local angle of attack seen by the fin
     CN   = kc*(P.aero.CNaFin*(P.aero.finCant(i) - aLoc) + P.aero.CNdTab*delta(i));
     Fi   = qbar*S*CN*tv;
@@ -59,10 +62,11 @@ if T > 0
     rT = [-(P.geo.L - xCg); 0; 0];
     F_B = F_B + Ft;
     M_B = M_B + cross(rT, Ft);
+    M_B(1) = M_B(1) + P.prop.rollTorque;   % roll torque under thrust (flight calibration)
 end
 
 alpha = atan2(vAirB(3), vAirB(1));
 beta  = asin(max(min(vAirB(2)/V, 1), -1));
 aoa   = acos(max(min(vAirB(1)/V, 1), -1));
-aux = [alpha; beta; mach; qbar; aoa; T; m; xCg];
+aux = [alpha; beta; mach; qbar; aoa; T; m; xCg; V];
 end
