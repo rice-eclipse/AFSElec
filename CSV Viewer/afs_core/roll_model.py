@@ -519,3 +519,153 @@ def write_csv(R, path):
         with open(p, "w", newline="", encoding="utf-8-sig") as fh:   # BOM: Excel reads the units right
             fh.write(text)
     return path, pts
+
+
+# ----------------------------------------------------------------------------------------------
+# What the roll fit window shows (both front ends draw from these)
+# ----------------------------------------------------------------------------------------------
+RANGES = [("rolltest", "Roll-test rows (roll_test = 1)"), ("crop", "Crop range"),
+          ("visible", "Visible range"), ("ab", "A–B range"), ("all", "Whole file")]
+
+# (key, row, col, title, x label, y label, colspan) of the plot grid; "tab" shares the time axis of "rate"
+ROLL_PLOTS = [
+    ("rate", 0, 0, "Roll rate: measured vs fitted model", "t (s)", "roll rate (deg/s)", 3),
+    ("tab", 1, 0, "Tab angle", "t (s)", "tab (deg)", 3),
+    ("Ld", 2, 0, "Tab effectiveness", "qbar (Pa)", "L_δ ((deg/s²)/deg)", 1),
+    ("Lp", 2, 1, "Roll damping", "qbar / V (Pa·s/m)", "−L_p (1/s)", 1),
+    ("L0", 2, 2, "Built-in roll", "qbar (Pa)", "L_0 (deg/s²)", 1),
+    ("map", 3, 0, "Roll rate per degree of tab vs speed", "speed (m/s)", "p_ss / (δ − trim) ((deg/s)/deg)", 1),
+    ("pv", 3, 1, "Steady rate per m/s vs tab angle", "tab (deg)", "p_ss / V ((deg/s)/(m/s))", 1),
+    ("tau", 3, 2, "Time constant vs speed", "speed (m/s)", "tau (s)", 1),
+]
+ROLL_PLOT_ROW_STRETCH = (3, 2, 4, 4)
+
+
+def pick_dataset(datasets):
+    """Id of the file with the most roll-test rows among those with a tab_deg column (None if none)."""
+    best, best_rows = None, -1
+    for ds in datasets.values():
+        if "tab_deg" not in ds.df:
+            continue
+        rows = int(np.sum(ds.array("roll_test") == 1)) if "roll_test" in ds.df else 0
+        if rows > best_rows:
+            best, best_rows = ds.id, rows
+    return best
+
+
+def default_range(ds, cropped):
+    """Roll-test rows when the file has them, else the crop / whole file."""
+    has_test = "roll_test" in ds.df and np.any(ds.array("roll_test") == 1)
+    return "rolltest" if has_test else ("crop" if cropped else "all")
+
+
+def status_html(R, label):
+    weak = R["r2Rate"] < 0.8 or len(R["doublets"]) < 2
+    return (f"<b>{label}</b>: {R['nRows']} {R['what']}, {len(R['doublets'])} {R['grouping']}s, "
+            f"{len(R['steps'])} steady steps · model explains <b>{100 * R['r2Rate']:.1f}%</b> of the roll rate"
+            + (" · <span style='color:#e34948'>weak fit, check the plots</span>" if weak else ""))
+
+
+def is_weak(R):
+    return R["r2Rate"] < 0.8 or len(R["doublets"]) < 2
+
+
+def plot_data(R):
+    """Curves of every plot: {key: {"title": str or None (keep the default), "yrange": (lo, hi) or None,
+    "items": [{"type": "line" | "points", "x", "y", "color": series index or "fg2", "width", "dash",
+    "name", "finite": break the line at NaNs}]}}."""
+    out = {k: dict(title=None, yrange=None, items=[]) for k, *_ in ROLL_PLOTS}
+
+    def line(key, x, y, color, name=None, width=2.0, dash=False, finite=False):
+        out[key]["items"].append(dict(type="line", x=np.asarray(x, float), y=np.asarray(y, float), color=color,
+                                      width=width, dash=dash, name=name, finite=finite))
+
+    def points(key, x, y, color, name):
+        out[key]["items"].append(dict(type="points", x=np.asarray(x, float), y=np.asarray(y, float), color=color,
+                                      width=0, dash=False, name=name, finite=False))
+
+    # time histories (stretches joined with gaps)
+    def joined(k):
+        return np.concatenate([np.r_[g[k], np.nan] for g in R["G"]])
+    t = np.concatenate([np.r_[g["t"], g["t"][-1]] for g in R["G"]])
+    line("rate", t, joined("p"), "fg2", "measured", width=1, finite=True)
+    line("rate", t, np.concatenate([np.r_[s, np.nan] for s in R["pSim"]]), 0, f"model (R² {R['r2Rate']:.3f})",
+         finite=True)
+    line("tab", t, joined("tab"), 1, "commanded", width=1.5, finite=True)
+    line("tab", t, np.concatenate([np.r_[d, np.nan] for d in R["dEff"]]), 1,
+         f"effective (+{R['delayMs']:g} ms, lag {R['lagMs']:g} ms)", width=1, dash=True, finite=True)
+    out["rate"]["title"] = (f"Roll rate: measured vs model   p' = {fmt(R['bDelta'])}·q·δ − {fmt(R['bP'])}·(q/V)·p + "
+                            f"{fmt(R['b0'])}·q")
+
+    D, St, pf = R["doublets"], R["steps"], R["param_fits"]
+
+    def arr(lst, k):
+        return np.array([d[k] for d in lst], float)
+
+    grp = R["grouping"]
+    if D:
+        q, qv, V = arr(D, "qbar_pa"), arr(D, "q_over_V"), arr(D, "speed_mps")
+        qq = np.linspace(0, q.max() * 1.1, 20)
+        points("Ld", q, arr(D, "L_delta"), 0, f"per {grp}")
+        f = pf["L_delta"]
+        line("Ld", qq, f["slope"] * qq, 0, f"points: {fmt(f['slope'])}·q (R² {fmt(f['r2'], 3)})")
+        line("Ld", qq, R["bDelta"] * qq, "fg2", f"model B_δ {fmt(R['bDelta'])}", dash=True)
+        out["Ld"]["title"] = f"Tab effect.  L_δ = {fmt(f['slope'])}·qbar"
+        xx = np.linspace(0, qv.max() * 1.1, 20)
+        points("Lp", qv, -arr(D, "L_p"), 2, f"per {grp}")
+        f = pf["damping"]
+        line("Lp", xx, f["slope"] * xx, 2, f"points: {fmt(f['slope'])}·q/V")
+        line("Lp", xx, R["bP"] * xx, "fg2", f"model B_p {fmt(R['bP'])}", dash=True)
+        out["Lp"]["title"] = f"Damping  −L_p = {fmt(f['slope'])}·qbar/V"
+        points("L0", q, arr(D, "L_0"), 3, f"per {grp}")
+        f = pf["L_0"]
+        line("L0", qq, f["slope"] * qq, 3, f"points: {fmt(f['slope'])}·q")
+        line("L0", qq, R["b0"] * qq, "fg2", f"model B_0 {fmt(R['b0'])}", dash=True)
+        out["L0"]["title"] = f"Built-in roll  L_0 = {fmt(f['slope'])}·qbar"
+        tau = arr(D, "tau_s")
+        ok = np.isfinite(tau) & (tau > 0)
+        points("tau", V[ok], tau[ok], 6, f"per {grp}")
+        vv = np.linspace(max(1.0, R["V"][0] * 0.8), R["V"][1] * 1.1, 60)
+        model = 2 / (R["bP"] * R["rho"] * vv)
+        line("tau", vv, model, 6, f"model {fmt(2 / (R['bP'] * R['rho']))}/V")
+        out["tau"]["title"] = f"Time constant  tau ≈ {fmt(2 / (R['bP'] * R['rho']))}/V  s"
+        out["tau"]["yrange"] = (0.0, float(np.nanmax(np.r_[tau[ok], model[vv > R['V'][0]]])) * 1.15)
+
+    # speed dependence: roll rate per degree of tab (from trim) should be K*V, one line for every angle
+    vv = np.linspace(0, R["V"][1] * 1.15, 40)
+    K, trim = R["K"], R["trim"]
+    line("map", vv, K * vv, 5, f"model {fmt(K)}·V")
+    out["map"]["title"] = f"Rate per deg of tab   p_ss/(δ − trim) = {fmt(K)}·V"
+    if St:
+        tabs = arr(St, "tab_deg")
+        points("map", arr(St, "speed_mps"), arr(St, "rate_dps") / (tabs - trim), 5, "measured steps")
+        points("pv", tabs, arr(St, "rate_per_mps"), 4, "measured steps")
+        xs = np.linspace(min(tabs.min(), 0) * 1.2 - 0.5, max(tabs.max(), 0) * 1.2 + 0.5, 20)
+        f = pf["rate_vs_tab"]
+        line("pv", xs, f["slope"] * xs + f["intercept"], 4, f"points: {fmt(f['slope'])}·δ {f['intercept']:+.3g}")
+        line("pv", xs, K * xs - K * trim, "fg2", f"model K {fmt(K)}, trim {fmt(trim)}", dash=True)
+        out["pv"]["title"] = f"Angle  p_ss/V = {fmt(f['slope'])}·δ {f['intercept']:+.3g}"
+    else:
+        out["pv"]["title"] = "Angle: no tab step was held long enough"
+    return out
+
+
+def calculator(R, V, d, want, rho):
+    """HTML answer of the calculator: steady rate and time constant at speed V for tab d, and the tab for a
+    wanted rate."""
+    K, trim, bP = R["K"], R["trim"], R["bP"]
+    q = 0.5 * rho * V * V
+    pss = K * V * (d - trim)
+    tau = V / (bP * q)
+    need = want / (K * V) + trim
+    lag = (R["delayMs"] + R["lagMs"]) / 1000
+    out = V < R["V"][0] or V > R["V"][1]
+    return (f"<p>At <b>{V:g} m/s</b> (qbar {q:.0f} Pa):</p>"
+            f"<p>Tab <b>{d:g}°</b> held → steady roll rate <b>{pss:+.0f} deg/s</b><br>"
+            f"&nbsp;&nbsp;reached with time constant tau = <b>{tau * 1000:.0f} ms</b> after ~{lag * 1000:.0f} ms of servo "
+            f"delay/lag: 63% at {(lag + tau) * 1000:.0f} ms, 95% at {(lag + 3 * tau) * 1000:.0f} ms</p>"
+            f"<p>For <b>{want:+g} deg/s</b> you need a tab of <b>{need:+.2f}°</b></p>"
+            f"<p>Roll rate per degree of tab here: <b>{abs(K) * V:.0f} deg/s per °</b></p>"
+            + (f"<p style='color:#e34948'>{V:g} m/s is outside the tested {R['V'][0]:.0f}–{R['V'][1]:.0f} m/s: "
+               "this is an extrapolation.</p>" if out else "")
+            + "<p style='color:gray'>p_ss = K·V·(δ − trim), tau = V/(B_p·qbar), δ = p/(K·V) + trim</p>")

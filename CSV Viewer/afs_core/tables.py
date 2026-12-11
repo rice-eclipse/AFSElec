@@ -160,24 +160,41 @@ _SENSOR_COLUMNS = (
     "tmp117_c,bus_v,current_ma,power_mw").split(",")
 
 
+def _firmware_files(filename, src_dir):
+    """The firmware file `filename` (at the top of src or in a subfolder), then every other .cpp in src."""
+    found, others = [], []
+    for root, _dirs, files in os.walk(src_dir):
+        for f in files:
+            if f == filename:
+                found.append(os.path.join(root, f))
+            elif f.endswith(".cpp"):
+                others.append(os.path.join(root, f))
+    return found + sorted(others)
+
+
 def firmware_header(filename, function, src_dir=FIRMWARE_SRC):
-    """Column names from logFile.writeHeader({...}) inside `function` of a firmware source file."""
-    try:
-        with open(os.path.join(src_dir, filename), encoding="utf-8", errors="replace") as fh:
-            src = fh.read()
-    except OSError:
-        return None
-    m = re.search(function + r"\s*\(\s*\)\s*\{.*?writeHeader\s*\(\s*\{(.*?)\}\s*\)", src, re.S)
-    if not m:
-        return None
-    body = re.sub(r"//[^\n]*", "", m.group(1))
-    cols = re.findall(r'"([^"]+)"', body)
-    return cols or None
+    """Column names from logFile.writeHeader({...}) inside `function` of the firmware source.
+
+    Looks in `filename` first, then in every other .cpp under src (files move between folders)."""
+    for path in _firmware_files(filename, src_dir):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                src = fh.read()
+        except OSError:
+            continue
+        m = re.search(function + r"\s*\(\s*\)\s*\{.*?writeHeader\s*\(\s*\{(.*?)\}\s*\)", src, re.S)
+        if not m:
+            continue
+        body = re.sub(r"//[^\n]*", "", m.group(1))
+        cols = re.findall(r'"([^"]+)"', body)
+        if cols:
+            return cols
+    return None
 
 
 def firmware_headers():
     """{'nav': [...], 'sensor': [...], 'source': ...} from the firmware source, else the web build's copy."""
-    nav = firmware_header("loop.cpp", "writeNavHeader")
+    nav = firmware_header("nav_logger.cpp", "writeNavHeader")
     sensor = firmware_header("boot.cpp", "writeCsvHeader")
     if nav or sensor:
         return {"nav": nav, "sensor": sensor, "source": "firmware source"}
@@ -196,7 +213,7 @@ def afs_column_layouts():
     nav, sensor = fw["nav"], fw["sensor"]
     layouts = [
         ("Nav log (nav_NNN.csv), current firmware", nav or _NAV_COLUMNS_V2,
-         f"{fw['source']} loop.cpp" if nav else "built-in copy"),
+         f"{fw['source']} nav_logger.cpp" if nav else "built-in copy"),
         ("Sensor log (flight_NNN.csv), current firmware", sensor or _SENSOR_COLUMNS,
          f"{fw['source']} boot.cpp" if sensor else "built-in copy"),
     ]

@@ -12,11 +12,46 @@ python flight_viewer.py --layout my_layout.json
 
 On Windows you can also double-click `Run CSV Viewer.bat` or drag CSVs onto it.
 
+## Web version
+
+The same viewer also runs in a browser, with nothing to install: the page loads Python
+([Pyodide](https://pyodide.org)) with numpy, pandas and scipy and runs this folder's `afs_core` package,
+so the numbers are computed by the same code as the desktop app. CSV files are read inside the page
+and are never uploaded. It has the main window (graphs, crop, A/B measure, derived signals, column
+names, CSV / PNG export, layouts) and every tool window: Analysis, Compare flights, XY plot,
+Roll / tab fit (downloads `roll_params.h`) and the 3D view (three.js).
+
+```
+python build_web.py --serve     # builds web/dist and serves it on http://localhost:8000
+```
+
+GitHub Actions (`.github/workflows/csv-viewer-pages.yml`) rebuilds it and publishes it to GitHub Pages
+on every push to `master` that touches `afs_core/`, `web/`, `build_web.py` or the firmware source, so
+the website always follows the code. One-time setup: repo **Settings ▸ Pages ▸ Source: GitHub Actions**.
+
+Differences from the desktop app: files come from the file picker or drag and drop (a layout asks for
+its CSVs by name); **Apply AFS column names** can't edit the file on disk, so it offers a download of
+the CSV with the header row added; `roll_params.h` and reports are downloaded rather than saved into
+the firmware folder; terrain tiles are cached by the browser rather than on disk. The first visit
+downloads about 30 MB (Python and its packages); after that the browser cache makes it start in a few
+seconds.
+
+## Code layout
+
+| Path | What |
+|---|---|
+| `afs_core/` | Everything that computes, shared by the desktop app and the web version, with no Qt or browser code: `dataset.py` (loading, time base, derived signals, events, summaries, export), `analysis.py` + `analysis_views.py` (Analysis and XY tools), `roll_model.py` (roll fit), `flight3d_model.py` (3D track, meshes, cameras, terrain), `tables.py` (constants, presets, export groups, firmware column layouts). |
+| `flight_viewer.py`, `roll_fit.py`, `flight_3d.py`, `flight_3d.qml` | Desktop app (PySide6 / pyqtgraph / Qt Quick 3D). |
+| `web/` | Web app: `index.html`, `js/` (worker + RPC to Python, canvas plotting, main window, dialogs, tools, 3D), `webapi.py` (the Python side of the page, a thin layer over `afs_core`). |
+| `build_web.py` | Builds `web/dist` (copies `afs_core` and the firmware's log columns in) and optionally serves it. |
+
+A change to `afs_core` shows up in both front ends. Put new calculations there, not in the UI files.
+
 ## What it does
 
 | Feature | How |
 |---|---|
-| CSVs without column names | A log saved without its header row (the first line is numbers) opens with columns `col_1`, `col_2`, … and a note in the status bar. `Data ▸ Apply AFS column names…` (`Ctrl+Shift+N`, toolbar, or right-click the file in the Flights list) names them from what the flight software logs: the current nav log and sensor log, read straight from `Code/MainSoftware/Main/src` (`loop.cpp` / `boot.cpp`) so they follow the firmware, plus earlier nav layouts. The format whose column count matches the file is picked and ticked. A preview puts each name beside the file's first three values. Other headerless files with the same width can be named in the same step. You can re-apply a different format if the first guess was wrong. Saved layouts remember the names. Tick **Also write the names into the CSV file** to add them to the file itself as a header row, so it opens already named next time. Only that one line is added; the data rows are untouched and the original is kept as `<file>.bak`. The tick is remembered. |
+| CSVs without column names | A log saved without its header row (the first line is numbers) opens with columns `col_1`, `col_2`, … and a note in the status bar. `Data ▸ Apply AFS column names…` (`Ctrl+Shift+N`, toolbar, or right-click the file in the Flights list) names them from what the flight software logs: the current nav log and sensor log, read straight from `Code/MainSoftware/Main/src` (`writeNavHeader` in `nav/nav_logger.cpp`, `writeCsvHeader` in `system/boot.cpp`) so they follow the firmware, plus earlier nav layouts. The format whose column count matches the file is picked and ticked. A preview puts each name beside the file's first three values. Other headerless files with the same width can be named in the same step. You can re-apply a different format if the first guess was wrong. Saved layouts remember the names. Tick **Also write the names into the CSV file** to add them to the file itself as a header row, so it opens already named next time. Only that one line is added; the data rows are untouched and the original is kept as `<file>.bak`. The tick is remembered. |
 | Graphs over time | Opening a file builds standard graphs (altitude, velocity, acceleration, rates, attitude). Drag columns from the browser onto a graph, or onto empty space for a new graph. Double-click a column to add it to the active graph (blue outline). |
 | Several Y axes in one graph | In a graph's **Series ▾** menu, pick a signal ▸ **Y axis** ▸ Left / Right / Right 2 … / **New axis on the right**, or use **One Y axis per unit** to split the whole graph at once (and **Put everything on one Y axis** to undo it). Each extra axis has its own scale. When an axis holds a single signal it takes that signal's color, and the legend tags signals `[L]`, `[R]`, `[R2]`. Dragging or scrolling on an axis scales only that axis. Shift+wheel and Fit Y act on every axis. Saved layouts keep each signal's axis. |
 | Scrolling & graph sizes | Graphs sit in a scrollable column. Use the mouse wheel or PgUp/PgDn to scroll through them. Drag a graph's bottom-edge grip (or use its −/+ buttons) to make it taller or shorter. Double-click the grip to reset the height. `Ctrl+0` fits every graph into the window. Saved layouts keep the heights. |

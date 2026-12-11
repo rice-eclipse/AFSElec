@@ -319,3 +319,43 @@ def filter_view(signal, filtered_all, kind, f1, f2):
 
 def range_label(a, b):
     return "whole file" if not (math.isfinite(a) and math.isfinite(b)) else f"{a:.3f} → {b:.3f} s (Δ {b - a:.3f} s)"
+
+
+# ----------------------------------------------------------------------------------------------
+# XY plot (one column against another, e.g. a ground track)
+# ----------------------------------------------------------------------------------------------
+def xy_defaults(cols):
+    """(x column, y column, equal aspect) to start with: a ground track when the file has one."""
+    def pick(prefs):
+        return next((p for p in prefs if p in cols), cols[0] if cols else None)
+    return pick(["east_m", "ve_mps"]), pick(["north_m", "vn_mps"]), "east_m" in cols and "north_m" in cols
+
+
+def xy_data(dss, xc, yc, a, b, color_by_time=False):
+    """Traces of y against x over a <= t <= b for each file that has both columns.
+
+    Returns dict(traces=[{id, x, y, scatter: (x, y, f) or None, start: (x, y), end: (x, y)}], info).
+    f is 0..1 along time for coloring (only for a single file).
+    """
+    overlay = len(dss) > 1
+    traces, total = [], 0
+    for ds in dss:
+        if xc not in ds.df or yc not in ds.df:
+            continue
+        i0, i1 = ds.index_range(a, b)
+        x, y = ds.array(xc)[i0:i1], ds.array(yc)[i0:i1]
+        ok = np.isfinite(x) & np.isfinite(y)
+        total += int(ok.sum())
+        tr = dict(id=ds.id, x=x, y=y, scatter=None, start=None, end=None)
+        if color_by_time and ok.any() and not overlay:
+            idx = np.flatnonzero(ok)
+            idx = idx[:: max(1, len(idx) // 15000)]
+            tt = ds.time[i0:i1][idx]
+            span = (tt[-1] - tt[0]) or 1.0
+            tr["scatter"] = (x[idx], y[idx], (tt - tt[0]) / span)
+        if ok.any():
+            f, l = np.flatnonzero(ok)[[0, -1]]
+            tr["start"], tr["end"] = (float(x[f]), float(y[f])), (float(x[l]), float(y[l]))
+        traces.append(tr)
+    span = f"{a:.3f} → {b:.3f} s" if math.isfinite(a) and math.isfinite(b) else "whole file"
+    return dict(traces=traces, info=f"{total:,} points, {span}.   ● start   ■ end")
