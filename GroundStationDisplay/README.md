@@ -16,6 +16,22 @@ Or double-click `Run Ground Station.bat`. It installs the packages the first tim
 
 Plug in the ground station Pico (`Code/GroundStation`), then pick its COM port in the window.
 
+## Web version
+
+[`web/index.html`](web/index.html) is the same dashboard as a single web page, with nothing to install. It reads the Pico through the browser's Web Serial API, so it needs **Chrome or Edge**, served from `https://` or `http://localhost`:
+
+```
+cd web
+python -m http.server 8000
+```
+
+Then open http://localhost:8000, click **Select Serial Port…** and pick the Pico. **Demo Mode** plays a simulated flight without any hardware.
+
+It shows the same status, plots, inspector and messages as the Python version. The differences:
+- A browser can't write files on its own. Every received line is kept in memory, and **Save Log** downloads it in the same format as `logs/telemetry_*.txt`. The page warns before you close it with data in it.
+- **Save Flight** downloads the CSV instead of opening a save dialog.
+- The settings are constants at the top of the page's `<script>`, not `config.py`.
+
 ## What it shows
 
 **Status bar**
