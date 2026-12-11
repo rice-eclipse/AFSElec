@@ -7,7 +7,7 @@
 | [`MainSoftware/Main/sim`](MainSoftware/Main/sim) | navsim: replays a flight log through the flight software on the PC | [README](MainSoftware/Main/sim/README.md) |
 | [`MainSoftware/BaseHelloWorld`](MainSoftware/BaseHelloWorld) | A minimal Pico SDK project with the custom board definition. Start here for a new standalone test program. | |
 | [`GroundStation`](GroundStation) | Firmware for a Pico 2 + RFM95W that receives the flight computer's telemetry | [README](GroundStation/README.md) |
-| [`GroundStationDisplay`](GroundStationDisplay) | Python dashboard for that telemetry | [README](GroundStationDisplay/README.md) |
+| [`../GroundStationDisplay`](../GroundStationDisplay) | Python dashboard for that telemetry (in the repository root) | [README](../GroundStationDisplay/README.md) |
 | [`old`](old) | Early Arduino `.ino` tests of the IMU, barometer and SPI from before the Pico SDK firmware. Archive only; nothing uses it. | |
 
 Every Pico project here is opened on its own in VS Code (File → Open Folder on that project's folder) with the Raspberry Pi Pico extension.

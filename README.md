@@ -27,7 +27,7 @@ The repo also holds:
 | [`Code/MainSoftware/Main/lib`](Code/MainSoftware/Main/lib) | Sensor drivers, SD card, FreeRTOS wrappers, the navigation EKF, LoRa radio | [README](Code/MainSoftware/Main/lib/README.md) |
 | [`Code/MainSoftware/Main/sim`](Code/MainSoftware/Main/sim) | **navsim**: replays a flight log through the flight software on the PC with different settings | [README](Code/MainSoftware/Main/sim/README.md) |
 | [`Code/GroundStation`](Code/GroundStation) | Pico 2 + RFM95W radio that receives telemetry | [README](Code/GroundStation/README.md) |
-| [`Code/GroundStationDisplay`](Code/GroundStationDisplay) | Live telemetry dashboard (Python) | [README](Code/GroundStationDisplay/README.md) |
+| [`GroundStationDisplay`](GroundStationDisplay) | Live telemetry dashboard (Python) | [README](GroundStationDisplay/README.md) |
 | [`Code/MainSoftware/BaseHelloWorld`](Code/MainSoftware/BaseHelloWorld) | Minimal Pico SDK project for the custom board (a starting template) | |
 | [`Code/old`](Code/old) | Early Arduino sensor tests (archive, not used) | [Code README](Code/README.md) |
 | [`AFS_Matlab`](AFS_Matlab) | MATLAB project: 6DOF Simulink model of the rocket and fin tabs, roll-test fit scripts | [README](AFS_Matlab/README.md), [FinTabSim](AFS_Matlab/FinTabSim/README.md) |
