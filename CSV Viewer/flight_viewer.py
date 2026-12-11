@@ -23,704 +23,27 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 import sys
 
 import numpy as np
-import pandas as pd
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
+# The data side (reading logs, events, derived signals, statistics, spectra ...) is the afs_core
+# package next to this file, shared with the web viewer (web/). This module is the desktop UI.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import analysis as an  # noqa: E402  (lives next to this file)
+from afs_core import analysis as an  # noqa: E402
+from afs_core import analysis_views as av  # noqa: E402
+from afs_core import dataset as dsm  # noqa: E402
+from afs_core.dataset import Dataset, write_csv_header  # noqa: E402
+from afs_core.tables import (  # noqa: E402
+    ALIGN_MODES, APP_NAME, AUTO_LAYOUT_MAX, DERIVED_HELP, DIVERGING, FILTER_KINDS, PRESETS, SEQ_BLUE,
+    STATE_COLUMNS, STATE_NAMES, STATE_SHADE_SLOT, THEMES, afs_column_layouts, export_groups, fmt, fmt_t,
+    format_name, is_angle, preset_columns, series_label, unit_of)
 
 Qt = QtCore.Qt
-APP_NAME = "AFS Flight Data Viewer"
 SERIES_MIME = "application/x-afs-series"
-
-# ----------------------------------------------------------------------------------------------
-# Theme: validated categorical palette (fixed order) + chart surfaces, light and dark steps
-# ----------------------------------------------------------------------------------------------
-THEMES = {
-    "light": dict(
-        bg="#fcfcfb", fg="#0b0b0b", fg2="#52514e", border="#d9d8d3", active="#2a78d6",
-        series=["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"],
-    ),
-    "dark": dict(
-        bg="#1a1a19", fg="#f0efec", fg2="#c3c2b7", border="#3a3936", active="#3987e5",
-        series=["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"],
-    ),
-}
-
-# Firmware FlightState enum (flight_state.h)
-STATE_NAMES = {0: "Launchpad", 1: "Powered ascent", 2: "Cruising", 3: "Descent", 4: "Landed"}
-STATE_SHADE_SLOT = {1: 1, 2: 0, 3: 6}   # series slot used to tint each in-flight state
-STATE_COLUMNS = ("flight_state", "state")
-
-TIME_CANDIDATES = ["t_us", "time_us", "timestamp_us", "t_ms", "time_ms", "timestamp_ms", "t_s",
-                   "time_s", "time", "timestamp", "t", "micros", "millis", "seconds", "sec"]
-TIME_UNITS = {"s": 1.0, "ms": 1e-3, "us": 1e-6, "ns": 1e-9}
-
-UNIT_SUFFIXES = [("_mps2", "m/s²"), ("_mps", "m/s"), ("_dps", "deg/s"), ("_deg", "deg"), ("_rad", "rad"),
-                 ("_mbar", "mbar"), ("_pa", "Pa"), ("_pct", "%"), ("_ma", "mA"), ("_mw", "mW"),
-                 ("_us", "µs"), ("_ms", "ms"), ("_g", "g"), ("_G", "gauss"), ("_c", "°C"),
-                 ("_m", "m"), ("_v", "V"), ("_s", "s")]
-
-# Graph presets: (title, candidate columns). Each preset holds a single unit (one y-axis).
-PRESETS = [
-    ("Altitude", ["alt_m", "baro_alt_m"]),
-    ("Velocity", ["vn_mps", "ve_mps", "vd_mps", "speed_mps"]),
-    ("Acceleration (IMU)", ["imu_ax_g", "imu_ay_g", "imu_az_g"]),
-    ("Acceleration (high-g)", ["kx_ax_g", "kx_ay_g", "kx_az_g"]),
-    ("Acceleration (body)", ["ax_mps2", "ay_mps2", "az_mps2"]),
-    ("Angular rate", ["imu_gx_dps", "imu_gy_dps", "imu_gz_dps", "p_dps", "q_dps", "r_dps", "roll_rate_dps"]),
-    ("Attitude", ["roll_deg", "pitch_deg", "yaw_deg", "tilt_deg"]),
-    ("Control tab", ["tab_deg"]),
-    ("Mach", ["mach"]),
-    ("Pressure", ["baro_mbar", "pressure_mbar"]),
-    ("Dynamic pressure", ["qbar_pa"]),
-    ("Magnetometer", ["mag_x_G", "mag_y_G", "mag_z_G"]),
-    ("Temperature", ["imu_temp_c", "baro_temp_c", "tmp117_c"]),
-    ("Bus voltage", ["bus_v"]),
-    ("Current", ["current_ma"]),
-    ("Attitude uncertainty", ["tilt_std_deg", "heading_std_deg"]),
-    ("Position uncertainty", ["alt_std_m", "horiz_std_m"]),
-    ("Flight state", ["flight_state"]),
-    ("High-g accel (nav)", ["high_g_accel_g"]),
-    ("EKF load", ["ekf_load_pct"]),
-]
-# Column groups for CSV export: (name, tooltip, column names or fnmatch patterns).
-# A group is offered only when the file has at least one of its columns.
-EXPORT_GROUPS = [
-    ("Raw sensors", "Sensor readings as logged: IMU, high-g accel, magnetometer, barometer",
-     ["imu_ax_g", "imu_ay_g", "imu_az_g", "imu_gx_dps", "imu_gy_dps", "imu_gz_dps",
-      "kx_ax_g", "kx_ay_g", "kx_az_g", "mag_x_G", "mag_y_G", "mag_z_G", "baro_mbar", "baro_alt_m",
-      "pressure_mbar", "high_g_accel_g"]),
-    ("Body rates & accel", "Body-frame angular rates and acceleration used by the EKF / control",
-     ["p_dps", "q_dps", "r_dps", "roll_rate_dps", "ax_mps2", "ay_mps2", "az_mps2"]),
-    ("Sensor biases", "EKF accelerometer and gyro bias estimates",
-     ["ba_x_mps2", "ba_y_mps2", "ba_z_mps2", "bg_x_dps", "bg_y_dps", "bg_z_dps"]),
-    ("Attitude", "Quaternion and Euler angles",
-     ["qw", "qx", "qy", "qz", "roll_deg", "pitch_deg", "yaw_deg", "tilt_deg", "tilt_az_deg"]),
-    ("Position & velocity", "EKF navigation solution",
-     ["north_m", "east_m", "alt_m", "vn_mps", "ve_mps", "vd_mps", "speed_mps", "baro_alt_m"]),
-    ("Uncertainty", "EKF standard deviations", ["*_std_*"]),
-    ("Aero / airdata", "Mach, dynamic pressure, static pressure", ["mach", "qbar_pa", "pressure_mbar"]),
-    ("Roll control", "Fin-tab command and roll controller signals",
-     ["tab_deg", "tab_us", "roll_test", "doublet", "roll_ctrl", "roll_angle_deg", "roll_cmd_deg",
-      "roll_rate_dps", "p_dps", "roll_deg", "mach", "qbar_pa"]),
-    ("Flight state", "Phase, state machine and event flags",
-     ["phase", "in_flight", "flight_state", "baro_locked", "high_g"]),
-    ("Power & temperature", "Bus voltage, current, power and temperatures",
-     ["bus_v", "current_ma", "power_mw", "*temp_c", "tmp117_c"]),
-    ("Diagnostics", "Sequence numbers, sample counts, EKF timing, dropped samples",
-     ["seq", "fresh", "ekf_load_pct", "ekf_max_us", "imu_n", "baro_n", "mag_n", "dropped"]),
-]
-
-# ----------------------------------------------------------------------------------------------
-# Column layouts the AFS flight software logs, for CSVs saved without a header row.
-# The current lists are read from the firmware source when it sits next to this viewer
-# (../Code/MainSoftware/Main/src), so they follow the firmware; the copies below are the fallback.
-# ----------------------------------------------------------------------------------------------
-FIRMWARE_SRC = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                             "..", "Code", "MainSoftware", "Main", "src"))
-_NAV_COLUMNS_V2 = (
-    "t_us,seq,phase,in_flight,flight_state,mach,baro_locked,high_g,high_g_accel_g,"
-    "p_dps,q_dps,r_dps,roll_rate_dps,ax_mps2,ay_mps2,az_mps2,"
-    "speed_mps,pressure_mbar,qbar_pa,tab_deg,tab_us,roll_test,doublet,"
-    "roll_ctrl,roll_angle_deg,roll_cmd_deg,"
-    "qw,qx,qy,qz,roll_deg,pitch_deg,yaw_deg,tilt_deg,tilt_az_deg,"
-    "north_m,east_m,alt_m,vn_mps,ve_mps,vd_mps,baro_alt_m,"
-    "tilt_std_deg,heading_std_deg,alt_std_m,horiz_std_m,"
-    "ba_x_mps2,ba_y_mps2,ba_z_mps2,bg_x_dps,bg_y_dps,bg_z_dps,"
-    "ekf_load_pct,ekf_max_us,imu_n,baro_n,mag_n,dropped,"
-    "imu_temp_c,baro_temp_c,board_temp_c,bus_v,current_ma,power_mw").split(",")
-_NAV_COLUMNS_V1 = (
-    "t_us,seq,phase,in_flight,flight_state,mach,baro_locked,high_g,high_g_accel_g,"
-    "p_dps,q_dps,r_dps,roll_rate_dps,ax_mps2,ay_mps2,az_mps2,"
-    "speed_mps,pressure_mbar,qbar_pa,tab_deg,tab_us,roll_test,doublet,"
-    "qw,qx,qy,qz,roll_deg,pitch_deg,yaw_deg,tilt_deg,tilt_az_deg,"
-    "north_m,east_m,alt_m,vn_mps,ve_mps,vd_mps,baro_alt_m,"
-    "tilt_std_deg,heading_std_deg,alt_std_m,horiz_std_m,"
-    "ba_x_mps2,ba_y_mps2,ba_z_mps2,bg_x_dps,bg_y_dps,bg_z_dps,"
-    "ekf_load_pct,ekf_max_us,imu_n,baro_n,mag_n,dropped").split(",")
-_SENSOR_COLUMNS = (
-    "t_us,seq,fresh,imu_ax_g,imu_ay_g,imu_az_g,imu_gx_dps,imu_gy_dps,imu_gz_dps,imu_temp_c,"
-    "kx_ax_g,kx_ay_g,kx_az_g,mag_x_G,mag_y_G,mag_z_G,baro_mbar,baro_temp_c,baro_alt_m,"
-    "tmp117_c,bus_v,current_ma,power_mw").split(",")
-
-
-def _firmware_header(filename, function):
-    """Column names from logFile.writeHeader({...}) inside `function` of a firmware source file."""
-    import re
-    try:
-        with open(os.path.join(FIRMWARE_SRC, filename), encoding="utf-8", errors="replace") as fh:
-            src = fh.read()
-    except OSError:
-        return None
-    m = re.search(function + r"\s*\(\s*\)\s*\{.*?writeHeader\s*\(\s*\{(.*?)\}\s*\)", src, re.S)
-    if not m:
-        return None
-    body = re.sub(r"//[^\n]*", "", m.group(1))
-    cols = re.findall(r'"([^"]+)"', body)
-    return cols or None
-
-
-def afs_column_layouts():
-    """[(name, columns, source)] the AFS flight software writes, current firmware first."""
-    nav = _firmware_header("loop.cpp", "writeNavHeader")
-    sensor = _firmware_header("boot.cpp", "writeCsvHeader")
-    layouts = [
-        ("Nav log (nav_NNN.csv), current firmware", nav or _NAV_COLUMNS_V2,
-         "firmware source loop.cpp" if nav else "built-in copy"),
-        ("Sensor log (flight_NNN.csv), current firmware", sensor or _SENSOR_COLUMNS,
-         "firmware source boot.cpp" if sensor else "built-in copy"),
-    ]
-    for name, cols in (("Nav log, earlier firmware", _NAV_COLUMNS_V2),
-                       ("Nav log, early firmware (no roll control / power)", _NAV_COLUMNS_V1),
-                       ("Sensor log, earlier firmware", _SENSOR_COLUMNS)):
-        if all(cols != c for _n, c, _s in layouts):
-            layouts.append((name, cols, "built-in copy"))
-    return layouts
-
-
-AUTO_LAYOUT_MAX = 5
-FLIGHT_MARGIN = (1.0, 2.0)   # seconds kept before launch / after landing by "Crop to flight"
-
-# How flights are lined up in time when comparing
-ALIGN_MODES = [("start", "File start"), ("launch", "Launch"), ("burnout", "Burnout"), ("apogee", "Apogee"),
-               ("landing", "Landing"), ("peak_accel", "Peak acceleration"), ("manual", "Manual offsets")]
-
-# Accelerometer column sets, with the factor that converts them to g
-ACCEL_SETS = [(("imu_ax_g", "imu_ay_g", "imu_az_g"), 1.0), (("kx_ax_g", "kx_ay_g", "kx_az_g"), 1.0),
-              (("ax_mps2", "ay_mps2", "az_mps2"), 1 / 9.80665)]
 LINE_STYLES = [Qt.PenStyle.SolidLine, Qt.PenStyle.DashLine, Qt.PenStyle.DotLine, Qt.PenStyle.DashDotLine]
-
-
-def format_name(signature) -> str:
-    cols = set(signature)
-    if "flight_state" in cols and "alt_m" in cols:
-        return "nav"
-    if "imu_ax_g" in cols and "baro_mbar" in cols:
-        return "sensor"
-    return f"{len(cols)} cols"
-
-
-def unit_of(col: str) -> str:
-    for suffix, unit in UNIT_SUFFIXES:
-        if col.endswith(suffix):
-            return unit
-    return ""
-
-
-# Angle units that wrap around, and their period (for "Unwrap" on a graph)
-ANGLE_PERIODS = {"deg": 360.0, "rad": 2 * math.pi}
-
-
-def is_angle(col: str) -> bool:
-    return unit_of(col) in ANGLE_PERIODS
-
-
-def unwrap_angle(a: np.ndarray, period: float) -> np.ndarray:
-    """Remove ±period/2 wrap-around jumps (e.g. +179° -> -179° becomes +181°), so the angle
-    accumulates continuously: two full rolls read 720° instead of a sawtooth. NaNs stay NaN."""
-    out = a.copy()
-    ok = np.isfinite(a)
-    if ok.sum() > 1:
-        out[ok] = np.unwrap(a[ok], period=period)
-    return out
-
-
-def fmt(v, digits=6) -> str:
-    if v is None or (isinstance(v, float) and not math.isfinite(v)):
-        return "—"
-    return f"{v:.{digits}g}"
-
-
-def fmt_t(t) -> str:
-    return "—" if t is None or not math.isfinite(t) else f"{t:.4f} s"
-
-
-# ----------------------------------------------------------------------------------------------
-# Data
-# ----------------------------------------------------------------------------------------------
-def write_csv_header(path, names, width):
-    """Add a header row to a headerless CSV in place and return the backup's path.
-
-    The header names the file's `width` columns by position (names past the end of the file are
-    dropped, columns past the end of names become col_N). The data rows are kept byte for byte, the
-    file's line ending is reused, and the untouched original is first copied to <file>.bak
-    (<file>.bak2, … if that exists). The new file is written beside it and swapped in, so a failure
-    can't leave a half-written CSV.
-    """
-    if not Dataset.sniff_headerless(path):
-        raise ValueError("the file already has a header row")
-    with open(path, "rb") as fh:
-        raw = fh.read()
-    eol = b"\r\n" if b"\r\n" in raw[:65536] else b"\n"
-    header = [names[i] if i < len(names) and names[i] else f"col_{i + 1}" for i in range(width)]
-    if len(set(header)) != len(header):
-        raise ValueError("the column names are not unique")
-    backup, n = path + ".bak", 1
-    while os.path.exists(backup):
-        n += 1
-        backup = f"{path}.bak{n}"
-    shutil.copy2(path, backup)
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(",".join(header).encode("utf-8") + eol)
-        fh.write(raw)
-    os.replace(tmp, path)
-    return backup
-
-
-class Dataset:
-    _next_id = 0
-
-    def __init__(self, path: str):
-        self.id = Dataset._next_id
-        Dataset._next_id += 1
-        self.path = os.path.abspath(path)
-        self.name = os.path.basename(path)
-        self.short = os.path.splitext(self.name)[0]
-        self.label = self.short          # display name, editable in the Flights list
-        self.slot = 0                    # palette slot (color) when comparing flights
-        self.color = None                # user color override
-        self.visible = True
-        self.warnings: list[str] = []
-
-        # A file without a header row (first line all numbers) gets col_1..col_N, so its first row
-        # isn't eaten as column names and each column keeps its position for "Apply column names".
-        self.headerless = self.sniff_headerless(path)
-        self.column_layout = None        # name of the column layout applied to a headerless file
-        self.positions: dict[str, int] = {}   # headerless: column name -> its position in the file
-        if self.headerless:
-            width = max(self.sniff_width(path), 1)
-            df = pd.read_csv(path, header=None, names=[f"col_{i + 1}" for i in range(width)],
-                             on_bad_lines="skip", skipinitialspace=True, low_memory=False)
-        else:
-            df = pd.read_csv(path, on_bad_lines="skip", skipinitialspace=True, low_memory=False)
-        df.columns = [str(c).strip() for c in df.columns]
-        if self.headerless:
-            self.positions = {c: i for i, c in enumerate(df.columns)}
-        for c in df.columns:
-            if not pd.api.types.is_numeric_dtype(df[c]):
-                df[c] = pd.to_numeric(df[c], errors="coerce")
-        df = df.dropna(axis=1, how="all")
-        if df.empty:
-            raise ValueError("no numeric data found")
-        self.positions = {c: i for c, i in self.positions.items() if c in df.columns}
-
-        self.derived: dict[str, str] = {}
-        self.time_unit = "auto"
-        self.zero_start = True
-        self.offset = 0.0
-        self.time = np.zeros(0)
-        self._set_frame(df)
-        self.compute_time()
-
-    def _set_frame(self, df):
-        """Detect the time column, sort by it and reset the column bookkeeping."""
-        self.time_col = self.detect_time_column(list(df.columns))
-        if self.time_col:
-            df = df.dropna(subset=[self.time_col])
-            if not df[self.time_col].is_monotonic_increasing:
-                df = df.sort_values(self.time_col, kind="stable")
-                self.warnings.append(f"{self.name}: time was not monotonic, rows were sorted")
-        self.df = df.reset_index(drop=True)
-        self.base_columns = list(self.df.columns)
-        self.signature = tuple(self.base_columns)   # files with equal signatures can be compared
-        self._cache: dict[str, np.ndarray] = {}
-
-    @staticmethod
-    def _first_line(path):
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if line.strip():
-                    return line
-        return ""
-
-    @classmethod
-    def sniff_headerless(cls, path) -> bool:
-        fields = [f.strip() for f in cls._first_line(path).split(",")]
-        fields = [f for f in fields if f]
-        if not fields:
-            return False
-        try:
-            for f in fields:
-                float(f)
-        except ValueError:
-            return False
-        return True
-
-    @staticmethod
-    def sniff_width(path, lines=200) -> int:
-        """Most common field count over the first rows (a cut-off row shouldn't set the width)."""
-        counts = {}
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for i, line in enumerate(fh):
-                if i >= lines:
-                    break
-                if line.strip():
-                    n = line.count(",") + 1
-                    counts[n] = counts.get(n, 0) + 1
-        return max(counts, key=counts.get) if counts else 0
-
-    @property
-    def raw_width(self) -> int:
-        """Columns in the file (for headerless files, including any that were all empty)."""
-        if self.headerless:
-            return max([self.sniff_width(self.path)] + [i + 1 for i in self.positions.values()])
-        return len(self.base_columns)
-
-    def first_rows(self, n=3):
-        """First n data rows as lists of strings, straight from the file (for previews)."""
-        rows, skip_header = [], not self.headerless
-        with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                if skip_header:
-                    skip_header = False
-                    continue
-                rows.append([f.strip() for f in line.rstrip("\r\n").split(",")])
-                if len(rows) >= n:
-                    break
-        return rows
-
-    def positional_names(self):
-        """Current name of each file column by position ('' for columns that were all empty)."""
-        out = [""] * (max(self.positions.values(), default=-1) + 1)
-        for c, i in self.positions.items():
-            out[i] = c
-        return out
-
-    def apply_column_names(self, names, layout_name=None):
-        """Name the columns by position: names[i] is the (i+1)-th column of the file.
-
-        Only for headerless files; can be repeated with another layout. Columns past the end of
-        names are called col_N; names past the end of the file are ignored. Derived signals are
-        kept only if they still evaluate.
-        """
-        if not self.headerless:
-            raise ValueError("this file has its own header row")
-        mapping = {}
-        for c in self.base_columns:
-            i = self.positions.get(c)
-            if i is not None:
-                mapping[c] = names[i] if i < len(names) and names[i] else f"col_{i + 1}"
-        base = self.df[self.base_columns].rename(columns=mapping)
-        keep = ~base.columns.duplicated()
-        base = base.loc[:, keep]
-        self.positions = {mapping[c]: self.positions[c] for c, k in zip(self.base_columns, keep)
-                          if k and c in mapping}
-        self.column_layout = layout_name
-        self.time_unit = "auto"
-        self._set_frame(base)
-        old_derived, self.derived = self.derived, {}
-        self.compute_time()
-        for name, expr in old_derived.items():
-            try:
-                self.set_derived(name, expr)
-            except Exception:
-                self.warnings.append(f"{self.name}: derived {name} no longer evaluates, removed")
-
-    @staticmethod
-    def detect_time_column(cols):
-        lower = {c.lower(): c for c in cols}
-        for cand in TIME_CANDIDATES:
-            if cand in lower:
-                return lower[cand]
-        for c in cols:
-            if "time" in c.lower():
-                return c
-        return None
-
-    @property
-    def n(self):
-        return len(self.df)
-
-    def resolved_unit(self) -> str:
-        if self.time_unit != "auto":
-            return self.time_unit
-        name = (self.time_col or "").lower()
-        if name.endswith("us") or "micro" in name:
-            return "us"
-        if name.endswith("ns"):
-            return "ns"
-        if name.endswith("ms") or "milli" in name:
-            return "ms"
-        return "s"
-
-    def array(self, col: str) -> np.ndarray:
-        a = self._cache.get(col)
-        if a is None:
-            a = self.df[col].to_numpy(dtype=float, na_value=np.nan)
-            self._cache[col] = a
-        return a
-
-    def values(self, col: str, unwrap=False) -> np.ndarray:
-        """Column values; unwrapped (continuous) if requested and the column is an angle."""
-        if not (unwrap and is_angle(col)):
-            return self.array(col)
-        key = "\0unwrap:" + col
-        a = self._cache.get(key)
-        if a is None:
-            a = unwrap_angle(self.array(col), ANGLE_PERIODS[unit_of(col)])
-            self._cache[key] = a
-        return a
-
-    def compute_time(self):
-        if self.time_col is None or self.time_col not in self.df:
-            raw = np.arange(self.n, dtype=float)
-        else:
-            raw = self.array(self.time_col) * TIME_UNITS[self.resolved_unit()]
-        t = raw.copy()
-        if self.zero_start and len(t):
-            finite = t[np.isfinite(t)]
-            if len(finite):
-                t -= finite[0]
-        self.time = t + self.offset
-        # derived signals may depend on t (ddt, integ, lowpass ...)
-        for name, expr in list(self.derived.items()):
-            try:
-                self.set_derived(name, expr)
-            except Exception as exc:  # keep the stale column rather than failing
-                self.warnings.append(f"{name}: {exc}")
-
-    # ---- derived signals ---------------------------------------------------------------
-    def namespace(self):
-        t = self.time
-
-        def ddt(x):
-            with np.errstate(divide="ignore", invalid="ignore"):
-                return np.gradient(np.asarray(x, float), t)
-
-        def integ(x):
-            x = np.nan_to_num(np.asarray(x, float))
-            out = np.zeros_like(x)
-            out[1:] = np.cumsum(0.5 * (x[1:] + x[:-1]) * np.diff(t))
-            return out
-
-        def smooth(x, n=5):
-            return pd.Series(np.asarray(x, float)).rolling(int(n), center=True, min_periods=1).mean().to_numpy()
-
-        def median(x, n=5):
-            return pd.Series(np.asarray(x, float)).rolling(int(n), center=True, min_periods=1).median().to_numpy()
-
-        def lowpass(x, fc):
-            """First-order low-pass, cutoff fc in Hz, handles uneven sample spacing."""
-            x = np.asarray(x, float)
-            out = np.empty_like(x)
-            rc = 1.0 / (2 * math.pi * float(fc))
-            dt = np.diff(t, prepend=t[0] if len(t) else 0.0)
-            alpha = dt / (rc + dt)
-            acc = np.nan
-            for i in range(len(x)):
-                xi = x[i]
-                if not math.isfinite(acc):
-                    acc = xi
-                elif math.isfinite(xi):
-                    acc += alpha[i] * (xi - acc)
-                out[i] = acc
-            return out
-
-        def mag(*xs):
-            return np.sqrt(sum(np.asarray(v, float) ** 2 for v in xs))
-
-        def col(name):
-            return self.array(name)
-
-        ns = {k: getattr(np, k) for k in (
-            "sqrt", "abs", "sin", "cos", "tan", "arcsin", "arccos", "arctan", "arctan2", "exp", "log",
-            "log10", "degrees", "radians", "hypot", "minimum", "maximum", "where", "clip", "pi",
-            "sign", "floor", "ceil", "cumsum", "unwrap", "isfinite", "nan")}
-        ns.update(np=np, t=t, ddt=ddt, integ=integ, smooth=smooth, median=median, lowpass=lowpass,
-                  mag=mag, col=col, g0=9.80665,
-                  fft_lowpass=lambda x, fc: an.fft_filter(t, x, "lowpass", fc),
-                  fft_highpass=lambda x, fc: an.fft_filter(t, x, "highpass", fc),
-                  fft_bandpass=lambda x, f1, f2: an.fft_filter(t, x, "bandpass", f1, f2),
-                  fft_bandstop=lambda x, f1, f2: an.fft_filter(t, x, "bandstop", f1, f2),
-                  unwrap_deg=lambda x: unwrap_angle(np.asarray(x, float), 360.0),
-                  unwrap_rad=lambda x: unwrap_angle(np.asarray(x, float), 2 * math.pi))
-        for stat in an.ROLLING_STATS:
-            ns[f"rolling_{stat}"] = (lambda s: lambda x, sec: an.rolling(t, x, sec, s))(stat)
-        for c in self.df.columns:
-            if c.isidentifier():
-                ns[c] = self.array(c)
-        return ns
-
-    def set_derived(self, name: str, expr: str):
-        res = eval(expr, {"__builtins__": {}}, self.namespace())  # local analysis tool
-        res = np.broadcast_to(np.asarray(res, dtype=float), (self.n,)).copy()
-        self.df[name] = res
-        self._cache.pop(name, None)
-        self._cache.pop("\0unwrap:" + name, None)
-        self.derived[name] = expr
-
-    def remove_derived(self, name):
-        self.derived.pop(name, None)
-        self._cache.pop(name, None)
-        self._cache.pop("\0unwrap:" + name, None)
-        if name in self.df:
-            del self.df[name]
-
-    def state_column(self):
-        for c in STATE_COLUMNS:
-            if c in self.df:
-                return c
-        return None
-
-    def segments(self, col):
-        """Contiguous runs of a discrete column: [(t0, t1, value)]."""
-        v = self.array(col)
-        t = self.time
-        ok = np.isfinite(v) & np.isfinite(t)
-        v, t = v[ok], t[ok]
-        if not len(v):
-            return []
-        cuts = np.flatnonzero(np.diff(v) != 0) + 1
-        starts = np.r_[0, cuts]
-        ends = np.r_[cuts, len(v)]
-        return [(t[s], t[e] if e < len(t) else t[-1], int(v[s])) for s, e in zip(starts, ends)]
-
-    def index_range(self, a, b):
-        return np.searchsorted(self.time, a, "left"), np.searchsorted(self.time, b, "right")
-
-    # ---- flight events & metrics (for comparing flights) -------------------------------
-    def accel_g(self):
-        """|acceleration| in g from the first accelerometer column set present, or None."""
-        for cols, k in ACCEL_SETS:
-            present = [c for c in cols if c in self.df]
-            if present:
-                return np.sqrt(sum(self.array(c) ** 2 for c in present)) * k
-        return None
-
-    def alt_col(self):
-        for c in ("alt_m", "baro_alt_m"):
-            if c in self.df and np.isfinite(self.array(c)).any():
-                return c
-        return None
-
-    def _first_second(self):
-        t = self.time
-        fin = t[np.isfinite(t)]
-        return max(1, int(np.searchsorted(t, fin[0] + 1.0))) if len(fin) else 1
-
-    def event_time(self, kind):
-        """Time (current time base) of 'start', 'launch', 'burnout', 'apogee', 'landing', 'peak_accel'."""
-        t = self.time
-        fin = np.isfinite(t)
-        if not fin.any():
-            return None
-        if kind == "start":
-            return float(t[fin][0])
-        st = self.state_column()
-        if st and kind in ("launch", "burnout", "landing"):
-            for t0, _t1, s in self.segments(st):
-                if (kind == "launch" and 1 <= s <= 3) or (kind == "burnout" and s == 2) or \
-                        (kind == "landing" and s == 4):
-                    return float(t0)
-        if kind == "apogee":
-            c = self.alt_col()
-            return float(t[int(np.nanargmax(self.array(c)))]) if c else None
-        if kind in ("launch", "peak_accel"):
-            a = self.accel_g()
-            if a is not None and np.isfinite(a).any():
-                if kind == "peak_accel":
-                    return float(t[int(np.nanargmax(a))])
-                base = np.nanmedian(a[: self._first_second()])
-                idx = np.flatnonzero(a > base + 1.5)          # 1.5 g above the resting reading
-                if len(idx):
-                    return float(t[idx[0]])
-            if kind == "launch":
-                c = self.alt_col()
-                if c:
-                    h = self.array(c)
-                    idx = np.flatnonzero(h > np.nanmedian(h[: self._first_second()]) + 10.0)
-                    if len(idx):
-                        return float(t[idx[0]])
-        return None
-
-    def flight_span(self, margin=True):
-        """(launch, landing) in the current time base, or None if no launch is found.
-
-        Landing is the Landed state; without one, the end of the last in-flight state, then the
-        altitude settling back near the pad after apogee, then the end of the file. With margin,
-        FLIGHT_MARGIN seconds are kept before launch and after landing (clamped to the data).
-        """
-        t = self.time
-        fin = t[np.isfinite(t)]
-        launch = self.event_time("launch")
-        if launch is None or not len(fin):
-            return None
-        landing = self.event_time("landing")
-        st = self.state_column()
-        if landing is None and st:
-            ends = [t1 for _t0, t1, s in self.segments(st) if 1 <= s <= 3]
-            if ends:
-                landing = float(ends[-1])
-        if landing is None:
-            c = self.alt_col()
-            apogee = self.event_time("apogee")
-            if c and apogee is not None:
-                h = self.array(c)
-                pad = np.nanmedian(h[: self._first_second()])
-                after = np.flatnonzero((t > apogee) & (h < pad + 5.0))
-                if len(after):
-                    landing = float(t[after[0]])
-        if landing is None or landing <= launch:
-            landing = float(fin[-1])
-        if margin:
-            launch = max(float(fin[0]), launch - FLIGHT_MARGIN[0])
-            landing = min(float(fin[-1]), landing + FLIGHT_MARGIN[1])
-        return float(launch), float(landing)
-
-    def metrics(self):
-        """Ordered {name: (value, unit)} of headline numbers for the Compare flights table."""
-        m = {}
-        t = self.time
-        fin = t[np.isfinite(t)]
-        if len(fin):
-            m["Duration"] = (fin[-1] - fin[0], "s")
-        dt = np.diff(fin)
-        dt = dt[dt > 0]
-        if len(dt):
-            m["Sample rate"] = (1 / np.median(dt), "Hz")
-        launch, burnout = self.event_time("launch"), self.event_time("burnout")
-        apogee, landing = self.event_time("apogee"), self.event_time("landing")
-        if launch is not None:
-            m["Launch at"] = (launch, "s")
-            if burnout is not None:
-                m["Burn time"] = (burnout - launch, "s")
-            if apogee is not None:
-                m["Time to apogee"] = (apogee - launch, "s")
-            if landing is not None:
-                m["Flight time"] = (landing - launch, "s")
-
-        def peak(col, absval=False):
-            if col in self.df:
-                a = self.array(col)
-                a = np.abs(a) if absval else a
-                if np.isfinite(a).any():
-                    return float(np.nanmax(a))
-            return None
-
-        for col, name, unit, absval in (
-                ("alt_m", "Apogee (EKF)", "m", False), ("baro_alt_m", "Apogee (baro)", "m", False),
-                ("speed_mps", "Max speed", "m/s", False), ("mach", "Max Mach", "", False),
-                ("qbar_pa", "Max dynamic pressure", "Pa", False), ("vd_mps", "Max descent rate", "m/s", False),
-                ("tilt_deg", "Max tilt", "deg", False), ("roll_rate_dps", "Max |roll rate|", "deg/s", True),
-                ("tab_deg", "Max |tab|", "deg", True), ("dropped", "Dropped rows", "", False)):
-            v = peak(col, absval)
-            if v is not None:
-                m[name] = (v, unit)
-        a = self.accel_g()
-        if a is not None and np.isfinite(a).any():
-            m["Peak acceleration"] = (float(np.nanmax(a)), "g")
-        if "bus_v" in self.df and np.isfinite(self.array("bus_v")).any():
-            m["Min bus voltage"] = (float(np.nanmin(self.array("bus_v"))), "V")
-        return m
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1379,19 +702,6 @@ class ColumnTree(QtWidgets.QTreeWidget):
 # ----------------------------------------------------------------------------------------------
 # Dialogs
 # ----------------------------------------------------------------------------------------------
-DERIVED_HELP = """<b>Expression</b> uses column names directly (or <code>col("name")</code>) and numpy.
-<br><code>t</code> = time (s) &nbsp; <code>g0</code> = 9.80665
-<br><code>mag(a, b, c)</code> vector magnitude &nbsp; <code>ddt(x)</code> derivative &nbsp; <code>integ(x)</code> integral
-<br><code>smooth(x, n)</code> moving average &nbsp; <code>median(x, n)</code> median filter
-&nbsp; <code>lowpass(x, fc_hz)</code>
-<br><code>fft_lowpass(x, fc)</code> <code>fft_highpass(x, fc)</code> <code>fft_bandpass(x, f1, f2)</code>
-<code>fft_bandstop(x, f1, f2)</code> (zero-phase)
-<br><code>rolling_mean/std/rms/min/max/median(x, seconds)</code> &nbsp; <code>unwrap_deg(x)</code> <code>unwrap_rad(x)</code>
-<br>sqrt abs sin cos tan arctan2 degrees radians exp log where clip unwrap …
-<br><i>e.g.</i> <code>mag(imu_ax_g, imu_ay_g, imu_az_g)</code>, <code>-vd_mps</code>,
-<code>ddt(baro_alt_m)</code>, <code>smooth(tab_deg, 25)</code>"""
-
-
 class DerivedDialog(QtWidgets.QDialog):
     def __init__(self, main, ds: Dataset, name="", expr=""):
         super().__init__(main)
@@ -1663,14 +973,8 @@ class CompareWindow(ToolWindow):
 
     def refresh(self, *_):
         dss = [d for d in self.main.datasets.values() if d.visible or self.hidden_cb.isChecked()]
-        mets = [d.metrics() for d in dss]
-        names, units = [], {}
-        for m in mets:
-            for k, (_v, u) in m.items():
-                if k not in units:
-                    names.append(k)
-                    units[k] = u
-        extra = ["Mean", "Spread (max − min)"] if len(dss) > 1 else []
+        ct = dsm.compare_table(dss, self.main.align_mode)
+        names, extra = ct["names"], ct["extra"]
         self.table.clear()
         self.table.setColumnCount(len(dss) + len(extra))
         self.table.setRowCount(len(names))
@@ -1686,27 +990,15 @@ class CompareWindow(ToolWindow):
         bold = self.table.font()
         bold.setBold(True)
         for r, name in enumerate(names):
-            unit = units[name]
-            self.table.setVerticalHeaderItem(r, QtWidgets.QTableWidgetItem(f"{name} [{unit}]" if unit else name))
-            vals = [m.get(name, (math.nan, ""))[0] for m in mets]
-            finite = [v for v in vals if math.isfinite(v)]
-            vmax = max(finite) if len(finite) > 1 else None
-            for c, v in enumerate(vals):
-                it = QtWidgets.QTableWidgetItem(fmt(v))
+            self.table.setVerticalHeaderItem(r, QtWidgets.QTableWidgetItem(dsm.compare_row_label(name, ct["units"][r])))
+            for c, txt in enumerate(ct["cells"][r]):
+                it = QtWidgets.QTableWidgetItem(txt)
                 it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                if vmax is not None and v == vmax and min(finite) != vmax:
+                if ct["bold"][r][c]:
                     it.setFont(bold)
                     it.setToolTip("Highest of the compared files")
                 self.table.setItem(r, c, it)
-            if extra:
-                for j, v in enumerate((np.mean(finite) if finite else math.nan,
-                                       (max(finite) - min(finite)) if finite else math.nan)):
-                    it = QtWidgets.QTableWidgetItem(fmt(float(v)))
-                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                    self.table.setItem(r, len(dss) + j, it)
-        mode = dict(ALIGN_MODES).get(self.main.align_mode, "")
-        self.info.setText(f"{len(dss)} file(s). Event times use the current alignment ({mode}). "
-                          "Bold = highest value in the row.")
+        self.info.setText(ct["info"])
 
     def rows(self):
         hdr = ["metric"] + [self.table.horizontalHeaderItem(c).text() for c in range(self.table.columnCount())]
@@ -1729,21 +1021,11 @@ class CompareWindow(ToolWindow):
                 csv.writer(fh).writerows(self.rows())
 
 
-SEQ_BLUE = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#0d366b"]
-DIVERGING = {"light": ("#2a78d6", "#f0efec", "#e34948"), "dark": ("#3987e5", "#383835", "#e66767")}
-FILTER_KINDS = [("Low-pass", "lowpass"), ("High-pass", "highpass"), ("Band-pass", "bandpass"),
-                ("Band-stop (notch)", "bandstop")]
-
-
 def blend(c1, c2, f):
     a, b = QtGui.QColor(c1), QtGui.QColor(c2)
     f = min(max(f, 0.0), 1.0)
     return QtGui.QColor(int(a.red() + (b.red() - a.red()) * f), int(a.green() + (b.green() - a.green()) * f),
                         int(a.blue() + (b.blue() - a.blue()) * f))
-
-
-def safe_name(s):
-    return "".join(ch if ch.isalnum() or ch == "_" else "p" if ch == "." else "_" for ch in s)
 
 
 class AnalysisWindow(ToolWindow):
@@ -1919,13 +1201,18 @@ class AnalysisWindow(ToolWindow):
         i0, i1 = ds.index_range(a, b)
         return t[i0:i1], y[i0:i1]
 
+    def signal(self, key):
+        """The analyzed range of a signal (and the whole file, for rolling stats / filters)."""
+        ds = self.main.datasets[key[0]]
+        t, y = self.full(key)
+        a, b = self.span()
+        i0, i1 = ds.index_range(a, b)
+        return {"key": key, "label": self.main.series_label(key), "unit": unit_of(key[1]),
+                "t": t[i0:i1], "y": y[i0:i1], "t_all": t, "y_all": y, "i0": i0, "i1": i1}
+
     def ref_expr(self, key):
         """Expression text for a column, wrapped in unwrap_deg/rad if unwrapping applies."""
-        col = key[1]
-        ref = col if col.isidentifier() else f'col("{col}")'
-        if self.unwrap_cb.isChecked() and is_angle(col):
-            ref = f"unwrap_{unit_of(col)}({ref})"
-        return ref
+        return av.ref_expr(key[1], self.unwrap_cb.isChecked())
 
     def _main_changed(self):
         if self.follow_cb.isChecked() and self.isVisible() and \
@@ -2015,9 +1302,7 @@ class AnalysisWindow(ToolWindow):
     # ---- refresh --------------------------------------------------------------------
     def refresh(self, *_):
         self.timer.stop()
-        a, b = self.span()
-        rng = "whole file" if not (math.isfinite(a) and math.isfinite(b)) else f"{a:.3f} → {b:.3f} s (Δ {b - a:.3f} s)"
-        self.range_lbl.setText(f"Analyzing: {rng}")
+        self.range_lbl.setText(f"Analyzing: {av.range_label(*self.span())}")
         fn = [self._update_stats, self._update_spectrum, self._update_spectrogram, self._update_histogram,
               self._update_correlation, self._update_rolling, self._update_filter][self.tabs.currentIndex()]
         QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -2052,16 +1337,8 @@ class AnalysisWindow(ToolWindow):
 
     def _update_stats(self):
         keys = self.selected()
-        try:
-            thr = float(self.thr_edit.text()) if self.thr_edit.text().strip() else None
-        except ValueError:
-            thr = None
-        results = [an.describe(*self.data(k), unit_of(k[1]), thr) for k in keys]
-        names = []
-        for res in results:
-            for name, _v, _u in res:
-                if name not in names:
-                    names.append(name)
+        res = av.stats_table([self.signal(k) for k in keys], av.parse_threshold(self.thr_edit.text()))
+        names = res["names"]
         tbl = self.st_table
         tbl.clear()
         tbl.setColumnCount(len(keys))
@@ -2074,14 +1351,12 @@ class AnalysisWindow(ToolWindow):
             tbl.setHorizontalHeaderItem(c, it)
         for r, name in enumerate(names):
             tbl.setVerticalHeaderItem(r, QtWidgets.QTableWidgetItem(name))
-        for c, res in enumerate(results):
-            for name, v, u in res:
-                txt = (f"{int(v):,}" if isinstance(v, int) or (name in ("Samples", "Missing (NaN)") or
-                                                                 "crossings" in name.lower()) and math.isfinite(v)
-                       else fmt(v)) + (f" {u}" if u and math.isfinite(v) else "")
-                it = QtWidgets.QTableWidgetItem(txt)
-                it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                tbl.setItem(names.index(name), c, it)
+        for c, col in enumerate(res["columns"]):
+            for r, txt in enumerate(col):
+                if txt:
+                    it = QtWidgets.QTableWidgetItem(txt)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    tbl.setItem(r, c, it)
 
     # ---- Spectrum -------------------------------------------------------------------
     def _build_spectrum(self):
@@ -2120,68 +1395,25 @@ class AnalysisWindow(ToolWindow):
         self._reset(self.sp_pw, self.sp_legend)
         db, logx = self.sp_db.isChecked(), self.sp_logx.isChecked()
         self.sp_pw.setLogMode(x=logx, y=False)
-        peaks_rows, info = [], []
-        sel = self.selected()
-        units = {unit_of(k[1]) for k in sel}
-        # Different units can't share one amplitude axis: show each relative to its own largest peak
-        normalize = len(units) > 1
-        for k in sel:
-            u = an.uniform(*self.data(k))
-            if u is None or len(u[1]) < 16:
-                info.append(f"{self.main.series_label(k)}: not enough samples")
-                continue
-            tt, yy, dt = u
-            fs = 1 / dt
-            if welch:
-                f, A, nseg = an.welch_psd(yy, fs, int(self.sp_seg.currentText()), self.sp_win.currentText(),
-                                          self.sp_det.currentText())
-                extra = f", {nseg} segments"
-            else:
-                f, A = an.amplitude_spectrum(yy, fs, self.sp_win.currentText(), self.sp_det.currentText())
-                extra = ""
-            Ap = A
-            if normalize:
-                ref = np.max(A[1:]) if len(A) > 1 and np.max(A[1:]) > 0 else 1.0
-                Ap = A / ref
-            Y = (10 if welch else 20) * np.log10(Ap + 1e-30) if db else Ap
-            if logx:
-                f, Y, A = f[1:], Y[1:], A[1:]
-            color = self.color(k)
-            self.sp_pw.plot(f, Y, pen=pg.mkPen(color, width=1.5), name=self.main.series_label(k))
-            pk = an.find_peaks(f, A, 6)
-            if pk:
-                idx = [int(np.searchsorted(f, p[0])) for p in pk]
-                self.sp_pw.plot(f[idx], Y[idx], pen=None, symbol="o", symbolSize=8, symbolBrush=color,
+        res = av.spectrum([self.signal(k) for k in self.selected()], welch, self.sp_win.currentText(),
+                          self.sp_det.currentText(), int(self.sp_seg.currentText()), db, logx)
+        for c in res["curves"]:
+            color = self.color(c["key"])
+            self.sp_pw.plot(c["f"], c["Y"], pen=pg.mkPen(color, width=1.5), name=c["label"])
+            if len(c["peaks_f"]):
+                self.sp_pw.plot(c["peaks_f"], c["peaks_Y"], pen=None, symbol="o", symbolSize=8, symbolBrush=color,
                                 symbolPen=pg.mkPen(self.main.theme["bg"], width=1.5))
-            for fr, amp in pk:
-                peaks_rows.append((k, fr, amp))
-            info.append(f"{self.main.series_label(k)}: fs {fs:.4g} Hz, Nyquist {fs / 2:.4g} Hz, "
-                        f"N {len(yy):,}, Δf {(f[1] - f[0]) if len(f) > 1 else 0:.4g} Hz{extra}")
-        unit = next(iter(units)) if len(units) == 1 else ""
-        if normalize:
-            ylab = "Relative to each signal's largest peak"
-            info.insert(0, "Mixed units → each spectrum is scaled to its own largest peak (peak table "
-                           "shows real values)")
-        elif welch:
-            ylab = f"PSD [{unit}²/Hz]" if unit else "PSD [/Hz]"
-        else:
-            ylab = f"Amplitude [{unit}]" if unit else "Amplitude"
-        self.sp_pw.setLabel("left", ylab + (" (dB)" if db else ""))
+        self.sp_pw.setLabel("left", res["ylabel"])
         self.sp_pw.setLabel("bottom", "Frequency (Hz)")
-        self.sp_peaks.setRowCount(len(peaks_rows))
-        for r, (k, fr, amp) in enumerate(peaks_rows):
-            u = unit_of(k[1])
-            u = (f"{u}²/Hz" if u else "/Hz") if welch else u
-            vals = [self.main.series_label(k), f"{fr:.5g}", f"{1 / fr:.5g}" if fr else "—",
-                    fmt(amp, 5) + (f" {u}" if u else "")]
-            for c, v in enumerate(vals):
+        self.sp_peaks.setRowCount(len(res["peaks"]))
+        for r, pk in enumerate(res["peaks"]):
+            for c, v in enumerate((pk["label"], pk["freq"], pk["period"], pk["amp"])):
                 it = QtWidgets.QTableWidgetItem(v)
                 if c == 0:
-                    it.setData(Qt.ItemDataRole.DecorationRole, QtGui.QColor(self.color(k)))
+                    it.setData(Qt.ItemDataRole.DecorationRole, QtGui.QColor(self.color(pk["key"])))
                 self.sp_peaks.setItem(r, c, it)
         self.sp_peaks.resizeColumnsToContents()
-        self.sp_info.setText("   ·   ".join(info) + ("   ·   Signals are resampled to an even grid at the "
-                                                     "median sample interval." if info else ""))
+        self.sp_info.setText(res["info"])
         self.sp_pw.autoRange()
 
     # ---- Spectrogram ----------------------------------------------------------------
@@ -2218,40 +1450,21 @@ class AnalysisWindow(ToolWindow):
         self._style(self.sg_pw)
         self.sg_bar.setColorMap(self._seq_cmap())
         k = self.sg_combo.currentData()
-        if k is None:
+        res = av.spectrogram(self.signal(tuple(k)) if k is not None else None, int(self.sg_seg.currentText()),
+                             av.parse_overlap(self.sg_ov.currentText()), self.sg_win.currentText(),
+                             self.sg_fmax.value())
+        if "error" in res:
             self.sg_img.clear()
-            self.sg_info.setText("Tick a signal on the left.")
+            self.sg_info.setText(res["error"])
             return
-        k = tuple(k)
-        u = an.uniform(*self.data(k))
-        nseg = int(self.sg_seg.currentText())
-        if u is None or len(u[1]) < 64:
-            self.sg_img.clear()
-            self.sg_info.setText("Not enough samples in the selected range.")
-            return
-        tt, yy, dt = u
-        fs = 1 / dt
-        ov = int(self.sg_ov.currentText().rstrip("%")) / 100
-        # Short range: shrink the window until there are enough time slices to be useful
-        asked = nseg
-        while nseg > 16 and (len(yy) - nseg) // max(1, int(nseg * (1 - ov))) + 1 < 24:
-            nseg //= 2
-        shrunk = f" (reduced from {asked} for this short range)" if nseg != asked else ""
-        centers, f, S = an.spectrogram(yy, fs, nseg, ov, self.sg_win.currentText())
-        step = (centers[1] - centers[0]) if len(centers) > 1 else nseg / fs
-        df = f[1] - f[0]
-        self.sg_img.setImage(S, autoLevels=False)
-        self.sg_img.setRect(QtCore.QRectF(tt[0] + centers[0] - step / 2, -df / 2, step * len(centers), df * len(f)))
-        lo, hi = np.percentile(S, [5, 99.7])
-        self.sg_bar.setLevels((lo, hi))
-        fmax = self.sg_fmax.value() or fs / 2
+        self.sg_img.setImage(res["S"], autoLevels=False)
+        self.sg_img.setRect(QtCore.QRectF(res["x0"], res["y0"], res["width"], res["height"]))
+        self.sg_bar.setLevels(res["levels"])
         self.sg_pw.setLabel("bottom", "Time (s)")
         self.sg_pw.setLabel("left", "Frequency (Hz)")
-        self.sg_pw.setXRange(tt[0], tt[-1], padding=0)
-        self.sg_pw.setYRange(0, min(fmax, fs / 2), padding=0)
-        self.sg_info.setText(f"{self.main.series_label(k)}: fs {fs:.4g} Hz, window {nseg} samples{shrunk} = "
-                             f"{nseg / fs:.4g} s, Δf {df:.4g} Hz, {len(centers)} time slices. "
-                             "Drag the color bar ends to change contrast.")
+        self.sg_pw.setXRange(*res["xrange"], padding=0)
+        self.sg_pw.setYRange(*res["yrange"], padding=0)
+        self.sg_info.setText(res["info"])
 
     # ---- Histogram ------------------------------------------------------------------
     def _build_histogram(self):
@@ -2271,35 +1484,19 @@ class AnalysisWindow(ToolWindow):
 
     def _update_histogram(self):
         self._reset(self.hi_pw, self.hi_legend)
-        bins = self.hi_bins.currentText()
-        bins = "auto" if bins == "Auto" else int(bins)
-        density = self.hi_density.isChecked()
-        info, units = [], set()
-        for k in self.selected():
-            _t, y = self.data(k)
-            y = y[np.isfinite(y)]
-            if not len(y):
-                continue
-            units.add(unit_of(k[1]))
-            edges, counts = an.histogram(y, bins, density)
-            color = self.color(k)
+        res = av.histogram([self.signal(k) for k in self.selected()], self.hi_bins.currentText(),
+                           self.hi_density.isChecked(), self.hi_fit.isChecked())
+        for c in res["curves"]:
+            color = self.color(c["key"])
             fill = QtGui.QColor(color)
             fill.setAlpha(60)
-            self.hi_pw.plot(edges, counts, stepMode="center", fillLevel=0, brush=fill,
-                            pen=pg.mkPen(color, width=1.5), name=self.main.series_label(k))
-            mu, sd = float(np.mean(y)), float(np.std(y))
-            if self.hi_fit.isChecked() and sd > 0:
-                x = np.linspace(edges[0], edges[-1], 300)
-                pdf = np.exp(-0.5 * ((x - mu) / sd) ** 2) / (sd * math.sqrt(2 * math.pi))
-                scale = 1.0 if density else len(y) * float(np.mean(np.diff(edges)))
-                self.hi_pw.plot(x, pdf * scale, pen=pg.mkPen(color, width=2, style=Qt.PenStyle.DashLine))
-            info.append(f"{self.main.series_label(k)}: n {len(y):,}, {len(counts)} bins, μ {fmt(mu, 5)}, "
-                        f"σ {fmt(sd, 5)}")
-        unit = units.pop() if len(units) == 1 else ""
-        self.hi_pw.setLabel("bottom", f"Value [{unit}]" if unit else "Value")
-        self.hi_pw.setLabel("left", "Probability density" if density else "Count")
-        self.hi_info.setText("   ·   ".join(info) + ("   ·   dashed = normal distribution with the same μ, σ"
-                                                     if info and self.hi_fit.isChecked() else ""))
+            self.hi_pw.plot(c["edges"], c["counts"], stepMode="center", fillLevel=0, brush=fill,
+                            pen=pg.mkPen(color, width=1.5), name=c["label"])
+            if c["fit_x"] is not None:
+                self.hi_pw.plot(c["fit_x"], c["fit_y"], pen=pg.mkPen(color, width=2, style=Qt.PenStyle.DashLine))
+        self.hi_pw.setLabel("bottom", res["xlabel"])
+        self.hi_pw.setLabel("left", res["ylabel"])
+        self.hi_info.setText(res["info"])
 
     # ---- Correlation ----------------------------------------------------------------
     def _build_correlation(self):
@@ -2347,66 +1544,34 @@ class AnalysisWindow(ToolWindow):
         tbl.setHorizontalHeaderLabels(labels)
         tbl.setVerticalHeaderLabels(labels)
         pos, mid, neg = DIVERGING["dark" if self.main.dark else "light"]
-        data = {k: self.data(k) for k in keys}
+        R = av.correlation_matrix([self.signal(k) for k in keys])
         for i in range(n):
-            for j in range(i, n):
-                if i == j:
-                    r = 1.0
-                else:
-                    g = an.common_grid(*data[keys[i]], *data[keys[j]])
-                    r = an.pearson(g[1], g[2]) if g is not None else math.nan
-                for (a, b) in ((i, j), (j, i)):
-                    it = QtWidgets.QTableWidgetItem("—" if not math.isfinite(r) else f"{r:+.3f}")
-                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    if math.isfinite(r):
-                        it.setBackground(blend(mid, pos if r >= 0 else neg, abs(r) * 0.85))
-                        it.setForeground(QtGui.QColor("#ffffff" if abs(r) > 0.6 else self.main.theme["fg"]))
-                    tbl.setItem(a, b, it)
+            for j in range(n):
+                r = R[i][j]
+                it = QtWidgets.QTableWidgetItem(av.corr_cell(r))
+                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if math.isfinite(r):
+                    it.setBackground(blend(mid, pos if r >= 0 else neg, abs(r) * 0.85))
+                    it.setForeground(QtGui.QColor("#ffffff" if abs(r) > 0.6 else self.main.theme["fg"]))
+                tbl.setItem(i, j, it)
 
         self._reset(self.co_pw)
         ka, kb = self.ca_combo.currentData(), self.cb_combo.currentData()
-        if ka is None or kb is None:
-            self.co_info.setText("Tick at least one signal (pick the same one twice for autocorrelation).")
+        ka, kb = (tuple(ka) if ka is not None else None), (tuple(kb) if kb is not None else None)
+        res = av.cross_correlation(self.signal(ka) if ka else None, self.signal(kb) if kb else None,
+                                   self.co_lag.value(), same=ka == kb)
+        self.co_info.setText(res["info"])
+        if res["x"] is None:
             return
-        ka, kb = tuple(ka), tuple(kb)
-        g = an.common_grid(*self.data(ka), *self.data(kb))
-        if g is None:
-            self.co_info.setText("These signals don't overlap in time.")
-            return
-        tt, ya, yb, dt = g
-        lags, r = an.xcorr(ya, yb, int(self.co_lag.value() / dt))
-        x = lags * dt
         th = self.main.theme
-        self.co_pw.plot(x, r, pen=pg.mkPen(th["series"][0], width=2))
+        self.co_pw.plot(res["x"], res["r"], pen=pg.mkPen(th["series"][0], width=2))
         self.co_pw.addItem(pg.InfiniteLine(0, angle=90, pen=pg.mkPen(th["fg2"], style=Qt.PenStyle.DotLine)))
         self.co_pw.setLabel("bottom", "Lag (s)")
         self.co_pw.setLabel("left", "Correlation r")
-        la, lb = self.main.series_label(ka), self.main.series_label(kb)
-        if ka == kb:
-            pk = [i for i in range(1, len(r) - 1) if x[i] > 0 and r[i] > r[i - 1] and r[i] >= r[i + 1] and r[i] > 0.2]
-            if pk:
-                i = pk[0]
-                self.co_pw.addItem(pg.InfiniteLine(x[i], angle=90, pen=pg.mkPen(th["series"][1], width=1.5)))
-                self.co_info.setText(f"Autocorrelation of {la}: first repeat at {x[i]:.4g} s "
-                                     f"(≈ {1 / x[i]:.4g} Hz, r = {r[i]:.3f}).")
-            else:
-                self.co_info.setText(f"Autocorrelation of {la}: no clear periodicity within ±{self.co_lag.value():g} s.")
-        else:
-            i = int(np.argmax(np.abs(r)))
-            lag = x[i]
-            zero = f"zero-lag r = {r[len(r) // 2]:+.3f}; grid Δt {dt:.4g} s"
-            self.co_pw.setYRange(-1, 1)
-            if abs(r[i]) < 0.3:
-                self.co_info.setText(f"No meaningful correlation between A = {la} and B = {lb} "
-                                     f"(largest |r| = {abs(r[i]):.3f} < 0.3), so no delay can be estimated ({zero}).")
-                return
-            self.co_pw.addItem(pg.InfiniteLine(lag, angle=90, pen=pg.mkPen(th["series"][1], width=1.5)))
-            rel = (f"A lags B by {lag:.4g} s" if lag > 0 else f"A leads B by {-lag:.4g} s" if lag < 0
-                   else "no delay")
-            edge = "  ⚠ peak is at the edge of the lag range; try a larger max lag." \
-                if abs(abs(lag) - self.co_lag.value()) < 2 * dt else ""
-            self.co_info.setText(f"Strongest correlation r = {r[i]:+.3f} at lag {lag:+.4g} s → {rel} "
-                                 f"(A = {la}, B = {lb}; {zero}).{edge}")
+        if res["yrange"]:
+            self.co_pw.setYRange(*res["yrange"])
+        if res["marker"] is not None:
+            self.co_pw.addItem(pg.InfiniteLine(res["marker"], angle=90, pen=pg.mkPen(th["series"][1], width=1.5)))
 
     # ---- Rolling statistics ---------------------------------------------------------
     def _build_rolling(self):
@@ -2435,25 +1600,23 @@ class AnalysisWindow(ToolWindow):
         if k is None:
             return
         k = tuple(k)
-        ds = self.main.datasets[k[0]]
-        t, y = self.full(k)
-        a, b = self.span()
-        i0, i1 = ds.index_range(a, b)
+        sig = self.signal(k)
         th = self.main.theme
         if self.ro_orig.isChecked():
             c = QtGui.QColor(th["fg2"])
             c.setAlpha(110)
-            self.ro_pw.plot(t[i0:i1], y[i0:i1], pen=pg.mkPen(c, width=1), name=f"{k[1]} (original)",
+            self.ro_pw.plot(sig["t"], sig["y"], pen=pg.mkPen(c, width=1), name=f"{k[1]} (original)",
                             connect="finite")
-        w = self.ro_win.value()
-        for i, (stat, cb) in enumerate(self.ro_checks.items()):
-            if cb.isChecked():
-                r = an.rolling(t, y, w, stat)   # whole file, so the window is full at the range edges
-                self.ro_pw.plot(t[i0:i1], r[i0:i1], pen=pg.mkPen(th["series"][i % len(th["series"])], width=2),
-                                name=f"rolling {stat} ({w:g} s)", connect="finite")
-        u = unit_of(k[1])
-        self.ro_pw.setLabel("left", u)
+        order = list(self.ro_checks)
+        for cur in av.rolling_curves(sig, self.ro_win.value(), self._rolling_checked()):
+            i = order.index(cur["stat"])
+            self.ro_pw.plot(sig["t"], cur["y"], pen=pg.mkPen(th["series"][i % len(th["series"])], width=2),
+                            name=cur["name"], connect="finite")
+        self.ro_pw.setLabel("left", unit_of(k[1]))
         self.ro_pw.setLabel("bottom", "Time (s)")
+
+    def _rolling_checked(self):
+        return [stat for stat, cb in self.ro_checks.items() if cb.isChecked()]
 
     def _rolling_to_graphs(self):
         k = self.ro_combo.currentData()
@@ -2461,8 +1624,7 @@ class AnalysisWindow(ToolWindow):
             return
         k = tuple(k)
         w = self.ro_win.value()
-        items = [(safe_name(f"{k[1]}_r{stat}_{w:g}s"), f"rolling_{stat}({self.ref_expr(k)}, {w:g})")
-                 for stat, cb in self.ro_checks.items() if cb.isChecked()]
+        items = av.rolling_derived(k[1], w, self._rolling_checked(), self.unwrap_cb.isChecked())
         if items:
             self.main.add_derived_series(self.main.datasets[k[0]], items, f"{k[1]} rolling {w:g} s")
 
@@ -2499,10 +1661,7 @@ class AnalysisWindow(ToolWindow):
         band = kind in ("bandpass", "bandstop")
         self.fi_f2.setVisible(band)
         self.fi_f2_lbl.setVisible(band)
-        f1, f2 = self.fi_f1.value(), self.fi_f2.value()
-        if band:
-            f1, f2 = sorted((f1, f2))
-        return kind, f1, (f2 if band else None)
+        return av.filter_params(kind, self.fi_f1.value(), self.fi_f2.value())
 
     def _update_filter(self):
         self._reset(self.fi_pw, self.fi_legend)
@@ -2512,49 +1671,35 @@ class AnalysisWindow(ToolWindow):
         if k is None:
             return
         k = tuple(k)
-        ds = self.main.datasets[k[0]]
-        t, y = self.full(k)
+        sig = self.signal(k)
+        t, y = sig["t_all"], sig["y_all"]
         ck = (k, kind, f1, f2, self.unwrap_cb.isChecked(), id(t), len(t))
         filt = self._filter_cache.get(ck)
         if filt is None:
             filt = an.fft_filter(t, y, kind, f1, f2)   # whole file -> no edge effects at the range edges
             self._filter_cache = {ck: filt}
-        a, b = self.span()
-        i0, i1 = ds.index_range(a, b)
+        res = av.filter_view(sig, filt, kind, f1, f2)
         th = self.main.theme
         c = QtGui.QColor(th["fg2"])
         c.setAlpha(110)
-        self.fi_pw.plot(t[i0:i1], y[i0:i1], pen=pg.mkPen(c, width=1), name="original", connect="finite")
-        self.fi_pw.plot(t[i0:i1], filt[i0:i1], pen=pg.mkPen(th["series"][0], width=2), name="filtered",
+        self.fi_pw.plot(res["t"], res["y"], pen=pg.mkPen(c, width=1), name="original", connect="finite")
+        self.fi_pw.plot(res["t"], res["yf"], pen=pg.mkPen(th["series"][0], width=2), name="filtered",
                         connect="finite")
         self.fi_pw.setLabel("left", unit_of(k[1]))
         self.fi_pw.setLabel("bottom", "Time (s)")
-        u0 = an.uniform(t[i0:i1], y[i0:i1])
-        u1 = an.uniform(t[i0:i1], filt[i0:i1])
-        if u0 is None or u1 is None or len(u0[1]) < 16:
-            self.fi_info.setText("Not enough samples in the selected range.")
+        if "error" in res:
+            self.fi_info.setText(res["error"])
             return
-        fs = 1 / u0[2]
         self.fi_spw.setLogMode(x=True, y=False)
-        top = -math.inf
-        for (uu, name, pen) in ((u0, "original", pg.mkPen(c, width=1)),
-                                (u1, "filtered", pg.mkPen(th["series"][0], width=1.5))):
-            f, A = an.amplitude_spectrum(uu[1], 1 / uu[2], "Hann", "Linear")
-            dB = 20 * np.log10(A[1:] + 1e-30)
-            top = max(top, float(np.max(dB)))
-            self.fi_spw.plot(f[1:], dB, pen=pen, name=name)
-        for fc in (f1, f2):
-            if fc is not None and fc > 0:   # log axis: lines are placed in log10 units
-                self.fi_spw.addItem(pg.InfiniteLine(math.log10(fc), angle=90,
-                                                    pen=pg.mkPen(th["series"][1], width=1.5,
-                                                                 style=Qt.PenStyle.DashLine)))
-        self.fi_spw.setYRange(top - 100, top + 5)   # 100 dB of range keeps the stop band readable
+        for (name, f, dB), pen in zip(res["spectra"], (pg.mkPen(c, width=1), pg.mkPen(th["series"][0], width=1.5))):
+            self.fi_spw.plot(f, dB, pen=pen, name=name)
+        for fc in res["cutoffs"]:   # log axis: lines are placed in log10 units
+            self.fi_spw.addItem(pg.InfiniteLine(math.log10(fc), angle=90,
+                                                pen=pg.mkPen(th["series"][1], width=1.5, style=Qt.PenStyle.DashLine)))
+        self.fi_spw.setYRange(*res["yrange"])
         self.fi_spw.setLabel("bottom", "Frequency (Hz)")
         self.fi_spw.setLabel("left", "Amplitude (dB)")
-        warn = "  ⚠ cutoff above Nyquist" if max(f1, f2 or 0) >= fs / 2 else ""
-        removed = np.nanstd(y[i0:i1] - filt[i0:i1])
-        self.fi_info.setText(f"Zero-phase FFT filter (no time shift). fs {fs:.4g} Hz, Nyquist {fs / 2:.4g} Hz. "
-                             f"Std of removed part: {fmt(removed, 4)} {unit_of(k[1])}.{warn}")
+        self.fi_info.setText(res["info"])
 
     def _filter_to_graphs(self):
         k = self.fi_combo.currentData()
@@ -2562,10 +1707,8 @@ class AnalysisWindow(ToolWindow):
             return
         k = tuple(k)
         kind, f1, f2 = self._filter_params()
-        args = f"{f1:g}" + (f", {f2:g}" if f2 is not None else "")
-        name = safe_name(f"{k[1]}_{kind}_{f1:g}" + (f"_{f2:g}" if f2 is not None else "") + "Hz")
-        self.main.add_derived_series(self.main.datasets[k[0]], [(name, f"fft_{kind}({self.ref_expr(k)}, {args})")],
-                                     f"{k[1]} {kind}")
+        name, expr = av.filter_derived(k[1], kind, f1, f2, self.unwrap_cb.isChecked())
+        self.main.add_derived_series(self.main.datasets[k[0]], [(name, expr)], f"{k[1]} {kind}")
 
 
 class ColumnNamesDialog(QtWidgets.QDialog):
@@ -2817,21 +1960,7 @@ class ExportCsvDialog(QtWidgets.QDialog):
 
     def _group_defs(self, ds):
         """[(name, tooltip, [columns present in ds], user_defined)]"""
-        import fnmatch
-        cols = list(ds.df.columns)
-        out = []
-        for name, tip, pats in EXPORT_GROUPS:
-            hit = [c for c in cols if any(fnmatch.fnmatchcase(c, p) for p in pats)]
-            if hit:
-                out.append((name, tip, hit, False))
-        derived = [c for c in cols if c not in ds.base_columns]
-        if derived:
-            out.append(("Derived", "Columns you added with Data ▸ derived columns", derived, False))
-        for name, gcols in self._user_groups().items():
-            hit = [c for c in cols if c in set(gcols)]
-            if hit:
-                out.append((name, "Your saved group (right-click to delete):\n" + ", ".join(hit), hit, True))
-        return out
+        return export_groups(ds, self._user_groups())
 
     def _build_groups(self):
         while self.group_grid.count():
@@ -3651,28 +2780,14 @@ class MainWindow(QtWidgets.QMainWindow):
         return ds.color or th["series"][ds.slot % len(th["series"])]
 
     def same_format(self, ds):
-        return [d for d in self.datasets.values() if d.signature == ds.signature]
+        return dsm.same_format(self.datasets, ds)
 
     def expand_compare(self, keys):
         """(file, column) -> that column in every visible file of the same format."""
-        out = []
-        for ds_id, col in keys:
-            ds = self.datasets[ds_id]
-            for d in self.same_format(ds):
-                k = (d.id, col)
-                if col in d.df and (d.id == ds_id or d.visible) and k not in out:
-                    out.append(k)
-        return out
+        return dsm.expand_compare(self.datasets, keys)
 
     def _inherit_derived(self, ds):
-        for other in self.same_format(ds):
-            if other is not ds:
-                for name, expr in other.derived.items():
-                    if name not in ds.derived:
-                        try:
-                            ds.set_derived(name, expr)
-                        except Exception:
-                            pass
+        dsm.inherit_derived(self.datasets, ds)
 
     def _add_to_existing_graphs(self, new_datasets):
         for ds in new_datasets:
@@ -3719,23 +2834,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _align_dataset(self, ds) -> bool:
         """Shift ds so the alignment event is at t = 0. False if the event wasn't found."""
-        mode = self.align_mode
-        if mode == "manual":
-            return True
-        ds.offset = 0.0
-        ds.compute_time()
-        if mode == "start":
-            return True
-        e = ds.event_time(mode)
-        if e is None:
-            return False
-        ds.offset = -e
-        ds.compute_time()
-        return True
+        return dsm.align_dataset(ds, self.align_mode)
 
     def _warn_alignment(self, labels):
-        name = dict(ALIGN_MODES).get(self.align_mode, self.align_mode)
-        self.status.showMessage(f"No '{name}' event found in {', '.join(labels)}; left at file start", 10000)
+        self.status.showMessage(dsm.alignment_warning(self.align_mode, labels), 10000)
 
     def set_file_visible(self, ds, on):
         ds.visible = on
@@ -4334,10 +3436,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return panel
 
     def series_label(self, key):
-        ds = self.datasets.get(key[0])
-        if ds is None:
-            return key[1]
-        return key[1] if len(self.datasets) <= 1 else f"{ds.label} · {key[1]}"
+        return series_label(self.datasets, key)
 
     def auto_layout(self, ds=None, clear=False):
         ds = ds or self.current_dataset()
@@ -4345,14 +3444,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if clear:
             self.clear_panels()
-        made = 0
-        for title, cols in PRESETS:
-            present = [c for c in cols if c in ds.df]
-            if present:
-                self.add_series([(ds.id, c) for c in present], None, title)
-                made += 1
-                if made >= AUTO_LAYOUT_MAX:
-                    break
+        made = preset_columns(ds, AUTO_LAYOUT_MAX)
+        for title, present in made:
+            self.add_series([(ds.id, c) for c in present], None, title)
         if not made:
             numeric = [c for c in ds.df.columns if c != ds.time_col][:3]
             for c in numeric:
@@ -4367,11 +3461,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if ds is None:
             m.addAction("(open a file first)").setEnabled(False)
             return
-        for title, cols in PRESETS:
-            present = [c for c in cols if c in ds.df]
-            if present:
-                m.addAction(f"{title}  ({', '.join(present)})",
-                            lambda p=present, t=title: self.add_series([(ds.id, c) for c in p], None, t))
+        for title, present in preset_columns(ds):
+            m.addAction(f"{title}  ({', '.join(present)})",
+                        lambda p=present, t=title: self.add_series([(ds.id, c) for c in p], None, t))
         m.addSeparator()
         m.addAction("All presets", lambda: [self.add_series([(ds.id, c) for c in cols if c in ds.df], None, t)
                                             for t, cols in PRESETS if any(c in ds.df for c in cols)])
@@ -4402,17 +3494,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return (lo, hi) if lo < hi else None
 
     def value_at(self, key, t, unwrap=False):
-        ds = self.datasets.get(key[0])
-        if ds is None or t is None or not len(ds.time) or key[1] not in ds.df:
-            return math.nan
-        tt = ds.time
-        if t < tt[0] or t > tt[-1]:
-            return math.nan
-        i = int(np.searchsorted(tt, t))
-        i = min(max(i, 0), len(tt) - 1)
-        if i > 0 and abs(tt[i - 1] - t) < abs(tt[i] - t):
-            i -= 1
-        return float(ds.values(key[1], unwrap)[i])
+        return dsm.value_at(self.datasets.get(key[0]), key[1], t, unwrap)
 
     def x_range(self):
         if not self.panels:
@@ -4474,16 +3556,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._x_range_changed()
 
     def refresh_state_shading(self):
-        segs = []
-        if self.shade_states:
-            for ds in self.datasets.values():
-                col = ds.state_column() if ds.visible else None
-                if col:
-                    segs = ds.segments(col)
-                    break
-        if self.crop:
-            c0, c1 = self.crop
-            segs = [(max(a, c0), min(b, c1), s) for a, b, s in segs if b > c0 and a < c1]
+        segs = dsm.state_segments(self.datasets, self.crop) if self.shade_states else []
         for p in self.panels:
             p.set_state_shading(segs)
 
@@ -4602,10 +3675,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def flight_span(self):
         """Launch → landing covering every visible file, or None."""
-        spans = [s for s in (d.flight_span() for d in self.datasets.values() if d.visible) if s]
-        if not spans:
-            return None
-        return min(s[0] for s in spans), max(s[1] for s in spans)
+        return dsm.flight_span(self.datasets)
 
     def crop_to_flight(self, quiet=False):
         span = self.flight_span()
@@ -4723,19 +3793,12 @@ class MainWindow(QtWidgets.QMainWindow):
             ds = self.datasets.get(key[0])
             if ds is None or key[1] not in ds.df:
                 continue
-            i0, i1 = ds.index_range(a, b)
-            y = ds.values(key[1], p.unwrap)[i0:i1]
-            y = y[np.isfinite(y)]
-            if len(y):
-                self._stats[(key, p.unwrap)] = (y.min(), y.max(), y.mean(), y.std())
-            else:
-                self._stats[(key, p.unwrap)] = (math.nan,) * 4
+            self._stats[(key, p.unwrap)] = ds.range_stats(key[1], a, b, p.unwrap)
         self.update_readout()
 
     def update_readout(self):
         rows = self._rows()
         stats = getattr(self, "_stats", {})
-        th = self.theme
         self.table.setColumnHidden(3, not self.measure_on)
         self.table.setColumnHidden(4, not self.measure_on)
         self.table.setColumnHidden(5, not self.measure_on)
@@ -4780,42 +3843,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.status.showMessage(f"t = {self.cursor_t:.4f} s")
 
     def _state_at(self, t):
-        if t is None:
-            return None
-        for ds in self.datasets.values():
-            col = ds.state_column()
-            if col:
-                v = self.value_at((ds.id, col), t)
-                if math.isfinite(v):
-                    return STATE_NAMES.get(int(v), str(int(v)))
-        return None
+        return dsm.state_at(self.datasets, t)
 
     # ---- events -----------------------------------------------------------------------
     def find_events(self):
-        events = []
-        for ds in self.datasets.values():
-            if not ds.visible:
-                continue
-            pre = "" if len(self.datasets) == 1 else f"{ds.label}: "
-            col = ds.state_column()
-            if col:
-                for t0, _t1, st in ds.segments(col)[1:]:
-                    events.append((t0, f"{pre}{STATE_NAMES.get(st, st)} begins"))
-            for c in ("alt_m", "baro_alt_m"):
-                if c in ds.df:
-                    a = ds.array(c)
-                    if np.isfinite(a).any():
-                        i = int(np.nanargmax(a))
-                        events.append((ds.time[i], f"{pre}Apogee ({c} = {a[i]:.1f} m)"))
-                    break
-            for c in ("imu_az_g", "kx_az_g", "ax_mps2", "high_g_accel_g"):
-                if c in ds.df:
-                    a = np.abs(ds.array(c))
-                    if np.isfinite(a).any():
-                        i = int(np.nanargmax(a))
-                        events.append((ds.time[i], f"{pre}Peak |{c}| = {a[i]:.2f}"))
-                    break
-        return sorted(events)
+        return dsm.find_events(self.datasets)
 
     def _build_events_menu(self):
         m = self.events_menu
@@ -4863,52 +3895,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return w
 
     def flight_summary(self):
-        lines = []
-        for ds in self.datasets.values():
-            t = ds.time[np.isfinite(ds.time)]
-            dt = np.diff(t)
-            dt = dt[dt > 0]
-            lines.append(f"=== {ds.label} ({ds.name}) ===")
-            lines.append(f"rows {ds.n:,}   columns {len(ds.base_columns)}   time column {ds.time_col}")
-            if len(t):
-                lines.append(f"duration {t[-1] - t[0]:.3f} s   ({t[0]:.3f} → {t[-1]:.3f} s)")
-            if len(dt):
-                med = np.median(dt)
-                gaps = int((dt > 5 * med).sum())
-                lines.append(f"sample rate ≈ {1 / med:.1f} Hz (median Δt {med * 1e3:.3f} ms), "
-                             f"max gap {dt.max() * 1e3:.1f} ms, {gaps} gaps > 5× median")
-
-            def peak(c, absval=False, unit=""):
-                if c in ds.df:
-                    a = ds.array(c)
-                    a2 = np.abs(a) if absval else a
-                    if np.isfinite(a2).any():
-                        i = int(np.nanargmax(a2))
-                        lines.append(f"  max {'|' + c + '|' if absval else c:<22} {a2[i]:12.3f} {unit:6} at t = {ds.time[i]:.3f} s")
-
-            lines.append("Peaks:")
-            for c, u in (("alt_m", "m"), ("baro_alt_m", "m"), ("speed_mps", "m/s"), ("mach", ""),
-                         ("qbar_pa", "Pa"), ("tilt_deg", "deg")):
-                peak(c, unit=u)
-            for c, u in (("vd_mps", "m/s"), ("imu_ax_g", "g"), ("imu_ay_g", "g"), ("imu_az_g", "g"),
-                         ("kx_ax_g", "g"), ("kx_ay_g", "g"), ("kx_az_g", "g"), ("high_g_accel_g", "g"),
-                         ("roll_rate_dps", "deg/s"), ("p_dps", "deg/s"), ("imu_gz_dps", "deg/s"),
-                         ("tab_deg", "deg"), ("current_ma", "mA")):
-                peak(c, absval=True, unit=u)
-            if "bus_v" in ds.df:
-                v = ds.array("bus_v")
-                lines.append(f"  bus voltage {np.nanmin(v):.3f} … {np.nanmax(v):.3f} V")
-            col = ds.state_column()
-            if col:
-                lines.append("Flight states:")
-                for t0, t1, st in ds.segments(col):
-                    lines.append(f"  {t0:10.3f} → {t1:10.3f} s  ({t1 - t0:8.3f} s)  {STATE_NAMES.get(st, st)}")
-            if "dropped" in ds.df:
-                lines.append(f"rows dropped by logger: {int(np.nanmax(ds.array('dropped')))}")
-            if ds.derived:
-                lines.append("Derived: " + ", ".join(f"{k} = {v}" for k, v in ds.derived.items()))
-            lines.append("")
-        TextDialog(self, "Flight summary", "\n".join(lines) or "No files open").exec()
+        TextDialog(self, "Flight summary", dsm.flight_summary(self.datasets)).exec()
 
     def column_stats(self):
         ds = self.current_dataset()
@@ -4917,17 +3904,7 @@ class MainWindow(QtWidgets.QMainWindow):
         (a, b), label = self.stats_range()
         if self.crop:
             a, b = max(a, self.crop[0]), min(b, self.crop[1])
-        i0, i1 = ds.index_range(a, b)
-        lines = [f"{ds.name}: {label} range, {i1 - i0:,} rows", "",
-                 f"{'column':<20}{'min':>14}{'max':>14}{'mean':>14}{'std':>14}"]
-        for c in ds.df.columns:
-            y = ds.array(c)[i0:i1]
-            y = y[np.isfinite(y)]
-            if len(y):
-                lines.append(f"{c:<20}{y.min():>14.6g}{y.max():>14.6g}{y.mean():>14.6g}{y.std():>14.6g}")
-            else:
-                lines.append(f"{c:<20}{'—':>14}")
-        TextDialog(self, "Column statistics", "\n".join(lines)).exec()
+        TextDialog(self, "Column statistics", dsm.column_stats(ds, a, b, label)).exec()
 
     # ---- export -----------------------------------------------------------------------
     def export_png(self):
@@ -4961,12 +3938,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                                         "CSV (*.csv)")
         if not path:
             return
-        a, b = self.range_for(rng)
-        i0, i1 = ds.index_range(a, b)
-        out = ds.df.iloc[i0:i1][cols].copy()
-        if dlg.time_cb.isChecked():
-            name = "time_s" if "time_s" not in out.columns else "time_s_plot"
-            out.insert(0, name, ds.time[i0:i1])
+        out = dsm.export_frame(ds, cols, *self.range_for(rng), add_time=dlg.time_cb.isChecked())
         out.to_csv(path, index=False)
         self.status.showMessage(f"Wrote {len(out):,} rows to {path}", 6000)
 
