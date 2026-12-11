@@ -1,6 +1,6 @@
 function C = afs_compare_flight(csvFile, opts)
 %AFS_COMPARE_FLIGHT Fly the Simulink model with a real flight's tab commands and compare with its log.
-%   C = AFS_COMPARE_FLIGHT() uses Flight 2's navsim replay ('Flight Data/AFS Flight 2(Dec 5th)_sim.csv').
+%   C = AFS_COMPARE_FLIGHT() uses Flight 2's navsim replay ('Flight Data/Flight 2/AFS Flight 2(Dec 5th)_sim.csv').
 %   C = AFS_COMPARE_FLIGHT(csvFile) uses another nav log.
 %
 %   AFS_FinTabSim runs with afs_params() (calibrated to Flight 2, roll response from roll_params.h)
@@ -11,7 +11,7 @@ function C = afs_compare_flight(csvFile, opts)
 %   opts.plot (true), opts.cal: a flight calibration struct to use instead of afs_params' default.
 if nargin < 1 || isempty(csvFile)
     here = fileparts(mfilename('fullpath'));
-    csvFile = fullfile(here, '..', '..', 'Flight Data', 'AFS Flight 2(Dec 5th)_sim.csv');
+    csvFile = fullfile(here, '..', '..', 'Flight Data', 'Flight 2', 'AFS Flight 2(Dec 5th)_sim.csv');
 end
 if nargin < 2, opts = struct(); end
 doPlot = ~isfield(opts, 'plot') || opts.plot;

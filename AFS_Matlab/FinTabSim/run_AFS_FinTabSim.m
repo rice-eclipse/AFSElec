@@ -33,7 +33,7 @@ for k = 1:2
         max(r.mach), r.drift, r.tiltApo, r.rollRateRms);
 end
 % Flight 2 (navsim replay: corrected speed); sim time = time since launch detection + tLaunch
-F2 = readtable(fullfile(here, '..', '..', 'Flight Data', 'AFS Flight 2(Dec 5th)_sim.csv'), 'VariableNamingRule', 'preserve');
+F2 = readtable(fullfile(here, '..', '..', 'Flight Data', 'Flight 2', 'AFS Flight 2(Dec 5th)_sim.csv'), 'VariableNamingRule', 'preserve');
 tF = double(F2.t_us)*1e-6;
 iL = find(F2.flight_state >= 1, 1); iA = find(F2.flight_state >= 3, 1);
 w = tF >= tF(iL) & tF <= tF(iA) + 0.3;

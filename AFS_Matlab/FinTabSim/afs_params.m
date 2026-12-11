@@ -221,7 +221,7 @@ end
 
 function cal = FLIGHT2_CAL()
 % Flight 2 (Dec 5, 2026), fitted by afs_calibrate_flight on the navsim replay
-% ('Flight Data/AFS Flight 2(Dec 5th)_sim.csv': corrected speed and attitude).
+% ('Flight Data/Flight 2/AFS Flight 2(Dec 5th)_sim.csv': corrected speed and attitude).
 % Fit: speed RMS 1.8 m/s, baro altitude RMS 3.4 m, apogee 271.2 m (log 271.5 m).
 %   Motor: 194 N s over 0.80 s (OpenRocket's curve: 316 N s over 1.25 s; a 229H255 is
 %   nominally 229 N s, so the real rocket may be heavier than the .ork, which trades off here).

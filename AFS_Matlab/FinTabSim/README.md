@@ -33,7 +33,7 @@ positive, the rocket rolls in the +x direction.
 ## Flight 2: the sim flies the real flight
 
 `afs_params` starts from the OpenRocket design and then applies a **flight calibration** fitted to
-Flight 2 (Dec 5) by `afs_calibrate_flight` (on the navsim replay `Flight Data/AFS Flight 2(Dec 5th)_sim.csv`,
+Flight 2 (Dec 5) by `afs_calibrate_flight` (on the navsim replay `Flight Data/Flight 2/AFS Flight 2(Dec 5th)_sim.csv`,
 whose speed and attitude are corrected). The constants are in `FLIGHT2_CAL` at the bottom of
 `afs_params.m`; `afs_params([], [], [])` gives the uncalibrated OpenRocket vehicle.
 
