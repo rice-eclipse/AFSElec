@@ -1,20 +1,19 @@
 """
-3D flight replay for the AFS Flight Data Viewer.
+3D flight replay for the AFS Flight Data Viewer (desktop).
 
-Plays a nav log back as a 3D rocket flying over the ground: position from north_m / east_m /
-alt_m, attitude from the qw..qz quaternion (IMU axes -> north-east-down). The default scene is a
-blank floor under a sky. Give a launch site (latitude, longitude) to replace the floor with real
-terrain: elevation from the AWS Terrain Tiles (Terrarium) and satellite / street-map imagery,
-cached on disk after the first download.
+Plays a nav log back as a 3D rocket flying over the ground. The default scene is a blank floor under
+a sky. Give a launch site (latitude, longitude) to replace the floor with real terrain: elevation
+from the AWS Terrain Tiles (Terrarium) and satellite / street-map imagery, cached on disk after the
+first download.
 
-The scene itself lives in flight_3d.qml (Qt Quick 3D); this module feeds it data.
+The track, rocket meshes, terrain maths, camera framing and HUD text are afs_core/flight3d_model.py
+(shared with the web viewer). The scene itself lives in flight_3d.qml (Qt Quick 3D); this module
+feeds it data.
 """
 from __future__ import annotations
 
 import hashlib
-import math
 import os
-import re
 
 import numpy as np
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
@@ -23,72 +22,19 @@ from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
 from PySide6.QtQuick3D import QQuick3DGeometry
 from PySide6.QtQuickWidgets import QQuickWidget
 
+from afs_core.flight3d_model import (
+    CAMERAS, ELEV_ATTRIBUTION, IMAGERY, SPEEDS, STATE_RGBA, TERRAIN_GRID, Terrain, Track, auto_terrain_radius,
+    best_3d_dataset, chase_distance, frame_scene, gps_from_dataset, heights_from_elevation, hud_lines,
+    imagery_rect, launch_time, onboard_camera, parse_latlon, path_span, playback_range, qrotate, relief_rgb,
+    rocket_meshes, terrain_plan, terrain_status, usable_for_3d)
+
 Qt = QtCore.Qt
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 QML_IMPORT_NAME = "AFS"
 QML_IMPORT_MAJOR_VERSION = 1
 
-STATE_NAMES = {0: "Launchpad", 1: "Powered ascent", 2: "Cruising", 3: "Descent", 4: "Landed"}
-STATE_RGBA = {0: (0.62, 0.62, 0.6, 1), 1: (1.0, 0.45, 0.18, 1), 2: (0.2, 0.55, 1.0, 1),
-              3: (0.66, 0.48, 1.0, 1), 4: (0.62, 0.62, 0.6, 1)}
-SPEEDS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 100]
-CAMERAS = ["Chase", "Overview", "Ground observer", "Onboard"]
-PATH_POINTS = 6000          # max vertices in the drawn flight path
-
-# Tile sources. Imagery: (label, url template, attribution, max zoom)
-ELEV_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
-ELEV_MAX_Z = 14
-IMAGERY = {
-    "satellite": ("Satellite", "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/"
-                  "MapServer/tile/{z}/{y}/{x}", "Imagery © Esri, Maxar, Earthstar Geographics", 18),
-    "street": ("Street map", "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-               "Map © OpenStreetMap contributors", 18),
-    "relief": ("Shaded relief (elevation only)", None, "", 0),
-}
 USER_AGENT = b"AFS-FlightViewer/1.0 (Qt)"
-
-
-# ----------------------------------------------------------------------------------------------
-# Quaternion helpers (w, x, y, z), Hamilton convention, rotating body vectors into the frame
-# ----------------------------------------------------------------------------------------------
-def qmul(a, b):
-    aw, ax, ay, az = np.moveaxis(np.asarray(a, float), -1, 0)
-    bw, bx, by, bz = np.moveaxis(np.asarray(b, float), -1, 0)
-    return np.stack([aw * bw - ax * bx - ay * by - az * bz,
-                     aw * bx + ax * bw + ay * bz - az * by,
-                     aw * by - ax * bz + ay * bw + az * bx,
-                     aw * bz + ax * by - ay * bx + az * bw], axis=-1)
-
-
-def mat_to_quat(m):
-    m = np.asarray(m, float)
-    tr = m[0, 0] + m[1, 1] + m[2, 2]
-    if tr > 0:
-        s = math.sqrt(tr + 1.0) * 2
-        q = [0.25 * s, (m[2, 1] - m[1, 2]) / s, (m[0, 2] - m[2, 0]) / s, (m[1, 0] - m[0, 1]) / s]
-    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
-        s = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2
-        q = [(m[2, 1] - m[1, 2]) / s, 0.25 * s, (m[0, 1] + m[1, 0]) / s, (m[0, 2] + m[2, 0]) / s]
-    elif m[1, 1] > m[2, 2]:
-        s = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2
-        q = [(m[0, 2] - m[2, 0]) / s, (m[0, 1] + m[1, 0]) / s, 0.25 * s, (m[1, 2] + m[2, 1]) / s]
-    else:
-        s = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2
-        q = [(m[1, 0] - m[0, 1]) / s, (m[0, 2] + m[2, 0]) / s, (m[1, 2] + m[2, 1]) / s, 0.25 * s]
-    q = np.array(q)
-    return q / np.linalg.norm(q)
-
-
-def qrotate(q, v):
-    w, x, y, z = q
-    u = np.array([x, y, z])
-    v = np.asarray(v, float)
-    return v + 2 * np.cross(u, np.cross(u, v) + w * v)
-
-
-# NED -> scene (x = east, y = up, z = south)
-Q_SCENE_FROM_NED = mat_to_quat([[0, 1, 0], [0, 0, -1], [-1, 0, 0]])
 
 
 # ----------------------------------------------------------------------------------------------
@@ -127,230 +73,6 @@ class MeshGeometry(QQuick3DGeometry):
         self.update()
 
 
-def grid_indices(rows, cols):
-    """Two triangles per cell of a rows x cols vertex grid (row-major)."""
-    r, c = np.meshgrid(np.arange(rows - 1), np.arange(cols - 1), indexing="ij")
-    a = (r * cols + c).ravel()
-    b, cc, d = a + cols, a + 1, a + cols + 1
-    return np.column_stack([a, b, cc, cc, b, d]).ravel()
-
-
-def lathe(ys, rs, segs=40):
-    """Surface of revolution about +y from a profile r(y). Returns pos, normal, index."""
-    ys, rs = np.asarray(ys, float), np.asarray(rs, float)
-    th = np.linspace(0, 2 * np.pi, segs + 1)
-    dr = np.gradient(rs, ys) if len(ys) > 2 else np.full_like(rs, (rs[-1] - rs[0]) / (ys[-1] - ys[0]))
-    nr, ny = 1 / np.sqrt(1 + dr ** 2), -dr / np.sqrt(1 + dr ** 2)
-    R, T = np.meshgrid(rs, th, indexing="ij")
-    Y = np.repeat(ys[:, None], len(th), axis=1)
-    pos = np.stack([R * np.cos(T), Y, R * np.sin(T)], -1).reshape(-1, 3)
-    NR = np.repeat(nr[:, None], len(th), 1)
-    nrm = np.stack([NR * np.cos(T), np.repeat(ny[:, None], len(th), 1), NR * np.sin(T)], -1).reshape(-1, 3)
-    return pos, nrm, grid_indices(len(ys), len(th))
-
-
-def disc(y, r, normal_y, segs=40):
-    th = np.linspace(0, 2 * np.pi, segs + 1)
-    pos = np.vstack([[0, y, 0], np.column_stack([r * np.cos(th), np.full_like(th, y), r * np.sin(th)])])
-    nrm = np.tile([0, normal_y, 0], (len(pos), 1))
-    idx = np.column_stack([np.zeros(segs), np.arange(1, segs + 1), np.arange(2, segs + 2)]).ravel()
-    return pos, nrm, idx
-
-
-def merge(*meshes):
-    P, N, I, off = [], [], [], 0
-    for p, n, i in meshes:
-        P.append(p)
-        N.append(n)
-        I.append(np.asarray(i) + off)
-        off += len(p)
-    return np.vstack(P), np.vstack(N), np.concatenate(I)
-
-
-def box(corners):
-    """Flat-shaded hexahedron from 8 corners (0-3 one face, 4-7 the opposite face, same order)."""
-    c = np.asarray(corners, float)
-    faces = [(0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
-    center = c.mean(axis=0)
-    P, N, I = [], [], []
-    for f in faces:
-        q = c[list(f)]
-        n = np.cross(q[1] - q[0], q[2] - q[0])
-        if np.linalg.norm(n) < 1e-12:
-            n = np.cross(q[2] - q[0], q[3] - q[0])
-        n /= np.linalg.norm(n)
-        if np.dot(n, q.mean(axis=0) - center) < 0:
-            n = -n
-        base = len(P) * 4
-        P.append(q)
-        N.append(np.tile(n, (4, 1)))
-        I.append([base, base + 1, base + 2, base, base + 2, base + 3])
-    return np.vstack(P), np.vstack(N), np.concatenate(I)
-
-
-def rocket_meshes(length, diameter):
-    """Body, nose, fins (+x fin separate) and flame, nose along +y, tail at y = 0."""
-    R = diameter / 2
-    ln = min(5 * R * 2, length * 0.35)               # tangent-ogive nose, ~5 calibers
-    lb = length - ln
-    body = merge(lathe([0, lb], [R, R]), disc(0, R, -1))
-    rho = (R * R + ln * ln) / (2 * R)
-    x = np.linspace(0, ln, 28)                         # 0 at the base of the nose, ln at the tip
-    r = np.sqrt(np.maximum(rho ** 2 - x ** 2, 0)) + R - rho
-    r[-1] = 0
-    nose = lathe(lb + x, r)
-    cr, ct, span = min(2.2 * diameter, length * 0.2), min(0.9 * diameter, length * 0.1), 1.1 * diameter
-    thick = max(0.004, diameter * 0.06)
-    fins = []
-    for k in range(4):
-        phi = k * np.pi / 2                            # fins at +x, +z, -x, -z (board axes)
-        e = np.array([np.cos(phi), 0, np.sin(phi)])    # radial
-        tn = np.array([-np.sin(phi), 0, np.cos(phi)]) * thick / 2
-        y = np.array([0, 1.0, 0])
-        # trapezoid: root chord along the body from the tail, swept leading edge, tip flush with the tail
-        pts = [R * 0.98 * e, R * 0.98 * e + cr * y, (R + span) * e + ct * y, (R + span) * e]
-        fins.append(box([p - tn for p in pts] + [p + tn for p in pts]))
-    flame_y = np.linspace(0, -length * 0.45, 16)
-    flame_r = R * 0.75 * np.sqrt(np.linspace(1, 0, 16)) * (1 + 0.15 * np.sin(np.linspace(0, 3, 16)))
-    flame = lathe(flame_y, flame_r, segs=24)
-    return dict(body=body, nose=nose, fin1=fins[0], fin=merge(*fins[1:]), flame=flame)
-
-
-# ----------------------------------------------------------------------------------------------
-# Flight track: positions and attitude in scene coordinates, sampled at any time
-# ----------------------------------------------------------------------------------------------
-class Track:
-    ALT_COLS = ("alt_m", "baro_alt_m")
-    STATE_COLS = ("flight_state", "state")
-
-    def __init__(self, ds):
-        self.ds = ds
-        df = ds.df
-        n = ds.n
-        zeros = np.zeros(n)
-        self.alt_col = next((c for c in self.ALT_COLS if c in df), None)
-        self.has_pos = self.alt_col is not None or ("north_m" in df and "east_m" in df)
-        self.has_att = all(c in df for c in ("qw", "qx", "qy", "qz"))
-        N = ds.array("north_m") if "north_m" in df else zeros
-        E = ds.array("east_m") if "east_m" in df else zeros
-        U = ds.array(self.alt_col) if self.alt_col else zeros
-        t = ds.time
-        good = np.isfinite(t) & np.isfinite(N) & np.isfinite(E) & np.isfinite(U)
-        if self.has_att:
-            q = np.column_stack([ds.array(c) for c in ("qw", "qx", "qy", "qz")])
-            norm = np.linalg.norm(q, axis=1)
-            good &= np.isfinite(norm) & (norm > 0.5)
-        self.rows = np.flatnonzero(good)
-        self.t = t[self.rows]
-        self.p = np.column_stack([E, U, -N])[self.rows]
-        if self.has_att:
-            q = q[self.rows] / norm[self.rows, None]
-            q = qmul(Q_SCENE_FROM_NED, q)
-            if len(q) > 1:   # keep neighbours on the same hemisphere so blending is smooth
-                flip = np.cumprod(np.where(np.einsum("ij,ij->i", q[1:], q[:-1]) < 0, -1.0, 1.0))
-                q[1:] *= flip[:, None]
-        else:
-            q = np.tile([1.0, 0, 0, 0], (len(self.rows), 1))
-        self.q = q
-        sc = next((c for c in self.STATE_COLS if c in df), None)
-        self.state = np.nan_to_num(ds.array(sc)[self.rows], nan=-1).astype(int) if sc else None
-
-        # decimated path (keeps every state change so path colours switch in the right place)
-        n = len(self.t)
-        k = max(1, n // PATH_POINTS)
-        keep = np.arange(0, n, k)
-        if self.state is not None and n > 1:
-            keep = np.union1d(keep, np.flatnonzero(np.diff(self.state)) + 1)
-        self.dec = np.union1d(keep, [n - 1]) if n else keep
-        rgba = np.array([STATE_RGBA.get(s, (0.85, 0.85, 0.85, 1)) for s in
-                         (self.state[self.dec] if self.state is not None else np.zeros(len(self.dec), int))])
-        self.dec_rgba = rgba.reshape(-1, 4)
-
-    @property
-    def empty(self):
-        return len(self.t) == 0
-
-    def span(self):
-        return (float(self.t[0]), float(self.t[-1])) if len(self.t) else (0.0, 0.0)
-
-    def locate(self, t):
-        """Index i and blend f so that sample = (1-f) * [i] + f * [i+1]."""
-        n = len(self.t)
-        if n < 2:
-            return 0, 0.0
-        i = int(np.clip(np.searchsorted(self.t, t, "right") - 1, 0, n - 2))
-        t0, t1 = self.t[i], self.t[i + 1]
-        f = float(np.clip((t - t0) / (t1 - t0), 0, 1)) if t1 > t0 else 0.0
-        return i, f
-
-    def sample(self, t):
-        i, f = self.locate(t)
-        if len(self.t) < 2:
-            return self.p[0], self.q[0], 0
-        p = self.p[i] * (1 - f) + self.p[i + 1] * f
-        q = self.q[i] * (1 - f) + self.q[i + 1] * f
-        q /= np.linalg.norm(q)
-        return p, q, (i if f < 0.5 else i + 1)
-
-    def events(self):
-        """[(label, t)] for launch, burnout, apogee, landing."""
-        ev = []
-        if self.empty:
-            return ev
-        if self.state is not None:
-            st, t = self.state, self.t
-            for label, cond in (("Launch", st >= 1), ("Burnout", st >= 2), ("Landing", st == 4)):
-                idx = np.flatnonzero(cond & (st <= 4))
-                if len(idx):
-                    ev.append((label, float(t[idx[0]])))
-            fl = np.flatnonzero((st >= 1) & (st <= 3))
-            seg = fl if len(fl) else np.arange(len(t))
-        else:
-            seg = np.arange(len(self.t))
-        i = seg[int(np.argmax(self.p[seg, 1]))]
-        ev.append(("Apogee", float(self.t[i])))
-        return sorted(ev, key=lambda e: e[1])
-
-    def robust_extent(self, idx=None):
-        """Bounds that ignore the wildest 0.5 % of points (EKF divergence would dwarf the flight)."""
-        p = self.p if idx is None else self.p[idx]
-        if not len(p):
-            return np.zeros(3), np.zeros(3)
-        return np.percentile(p, 0.5, axis=0), np.percentile(p, 99.5, axis=0)
-
-
-# ----------------------------------------------------------------------------------------------
-# Terrain: elevation + imagery tiles around a launch site
-# ----------------------------------------------------------------------------------------------
-def meters_per_degree(lat):
-    phi = math.radians(lat)
-    m_lat = 111132.954 - 559.822 * math.cos(2 * phi) + 1.175 * math.cos(4 * phi)
-    m_lon = 111412.84 * math.cos(phi) - 93.5 * math.cos(3 * phi)
-    return m_lat, m_lon
-
-
-def world_px(lat, lon, z):
-    """Global Web-Mercator pixel coordinates at zoom z (256 px tiles)."""
-    n = 256.0 * (2 ** z)
-    lat = np.clip(lat, -85.05, 85.05)
-    x = (np.asarray(lon) + 180.0) / 360.0 * n
-    y = (1 - np.arcsinh(np.tan(np.radians(lat))) / np.pi) / 2 * n
-    return x, y
-
-
-def zoom_for(lat, span_m, pixels, zmax):
-    mpp = span_m / pixels
-    z = int(math.floor(math.log2(156543.03 * max(math.cos(math.radians(lat)), 0.05) / mpp)))
-    return max(1, min(zmax, z))
-
-
-def tile_range(lat0, lon0, radius, z):
-    m_lat, m_lon = meters_per_degree(lat0)
-    dlat, dlon = radius / m_lat, radius / m_lon
-    x0, y0 = world_px(lat0 + dlat, lon0 - dlon, z)
-    x1, y1 = world_px(lat0 - dlat, lon0 + dlon, z)
-    return int(x0 // 256), int(y0 // 256), int(x1 // 256), int(y1 // 256)
-
 
 def image_to_rgb(img: QtGui.QImage) -> np.ndarray:
     img = img.convertToFormat(QtGui.QImage.Format.Format_RGB32)
@@ -360,56 +82,17 @@ def image_to_rgb(img: QtGui.QImage) -> np.ndarray:
     return a[..., [2, 1, 0]].astype(np.float64)     # BGRA in memory -> RGB
 
 
-def bilinear(img, x, y):
-    h, w = img.shape[:2]
-    x = np.clip(x, 0, w - 1.001)
-    y = np.clip(y, 0, h - 1.001)
-    x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
-    fx, fy = x - x0, y - y0
-    return (img[y0, x0] * (1 - fx) * (1 - fy) + img[y0, x0 + 1] * fx * (1 - fy)
-            + img[y0 + 1, x0] * (1 - fx) * fy + img[y0 + 1, x0 + 1] * fx * fy)
 
-
-class Terrain:
-    """Height grid (metres above the pad) over [-R, R] east and north of the pad."""
-
-    def __init__(self, lat, lon, radius, heights, pad_elev, texture, attribution):
-        self.lat, self.lon, self.R = lat, lon, radius
-        self.h = heights                 # (G, G); row 0 = north edge, col 0 = west edge
-        self.pad_elev = pad_elev
-        self.texture = texture
-        self.attribution = attribution
-
-    def height_at(self, x, z):
-        """Ground height under scene points (x = east, z = south)."""
-        G = self.h.shape[0]
-        col = (np.asarray(x) + self.R) / (2 * self.R) * (G - 1)
-        row = (np.asarray(z) + self.R) / (2 * self.R) * (G - 1)
-        inside = (col >= 0) & (col <= G - 1) & (row >= 0) & (row <= G - 1)
-        return np.where(inside, bilinear(self.h, col, row), np.nan)
-
-    def mesh(self):
-        G = self.h.shape[0]
-        s = np.linspace(-self.R, self.R, G)
-        X, Z = np.meshgrid(s, s)                          # rows: z from -R (north) to +R (south)
-        Y = self.h
-        d = s[1] - s[0]
-        dYdz, dYdx = np.gradient(Y, d, d)
-        nrm = np.stack([-dYdx, np.ones_like(Y), -dYdz], -1)
-        nrm /= np.linalg.norm(nrm, axis=-1, keepdims=True)
-        # Qt Quick 3D samples images with v = 0 at the bottom row, so north (z = -R) is v = 1
-        uv = np.stack([(X + self.R) / (2 * self.R), (self.R - Z) / (2 * self.R)], -1)
-        pos = np.stack([X, Y, Z], -1)
-        return pos.reshape(-1, 3), nrm.reshape(-1, 3), uv.reshape(-1, 2), grid_indices(G, G)
-
-
+# ----------------------------------------------------------------------------------------------
+# Terrain: elevation + imagery tiles around a launch site
+# ----------------------------------------------------------------------------------------------
 class TerrainLoader(QtCore.QObject):
     """Downloads (or reads from the disk cache) the tiles around a site and builds a Terrain."""
     done = QtCore.Signal(object)
     failed = QtCore.Signal(str)
     progress = QtCore.Signal(str)
 
-    GRID = 201
+    GRID = TERRAIN_GRID
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -433,23 +116,11 @@ class TerrainLoader(QtCore.QObject):
         self.cancel()
         job = self.job
         self.req = dict(lat=lat, lon=lon, R=radius, imagery=imagery)
-        ze = zoom_for(lat, 2 * radius, 256, ELEV_MAX_Z)
-        plan = {"elev": (ze, ELEV_URL)}
-        _, url, _, zmax = IMAGERY.get(imagery, IMAGERY["relief"])
-        if url:
-            zi = zoom_for(lat, 2 * radius, 2048, zmax)
-            while zi > 1:
-                x0, y0, x1, y1 = tile_range(lat, lon, radius, zi)
-                if (x1 - x0 + 1) * (y1 - y0 + 1) <= 64:
-                    break
-                zi -= 1
-            plan["img"] = (zi, url)
-        self.plan = plan
+        self.plan = terrain_plan(lat, lon, radius, imagery)
         self.tiles = {}            # (kind, x, y) -> QImage or None
         self.pending = 0
         self.errors = []
-        for kind, (z, url) in plan.items():
-            x0, y0, x1, y1 = tile_range(lat, lon, radius, z)
+        for kind, (z, url, (x0, y0, x1, y1)) in self.plan.items():
             for ty in range(y0, y1 + 1):
                 for tx in range(x0, x1 + 1):
                     path = os.path.join(self.cache, kind if kind == "elev" else imagery, str(z), str(tx), f"{ty}.img")
@@ -497,8 +168,7 @@ class TerrainLoader(QtCore.QObject):
             self._finish(job)
 
     def _mosaic(self, kind):
-        z, _ = self.plan[kind]
-        x0, y0, x1, y1 = tile_range(self.req["lat"], self.req["lon"], self.req["R"], z)
+        z, _url, (x0, y0, x1, y1) = self.plan[kind]
         img = QtGui.QImage((x1 - x0 + 1) * 256, (y1 - y0 + 1) * 256, QtGui.QImage.Format.Format_RGB32)
         img.fill(QtGui.QColor("#808080") if kind == "img" else QtGui.QColor(128, 0, 0))   # 128,0,0 = sea level
         missing = 0
@@ -523,25 +193,14 @@ class TerrainLoader(QtCore.QObject):
                 why = self.errors[0] if self.errors else "no tiles"
                 self.failed.emit(f"Couldn't download elevation data ({why}).")
                 return
-            rgb = image_to_rgb(img)
-            elev = rgb[..., 0] * 256 + rgb[..., 1] + rgb[..., 2] / 256 - 32768
-            m_lat, m_lon = meters_per_degree(lat)
             G = self.GRID
-            s = np.linspace(-R, R, G)
-            E, Nn = np.meshgrid(s, -s)                    # row 0 = north
-            px, py = world_px(lat + Nn / m_lat, lon + E / m_lon, z)
-            h = bilinear(elev, px - ox - 0.5, py - oy - 0.5)
-            cx, cy = world_px(lat, lon, z)
-            pad = float(bilinear(elev, np.array([cx - ox - 0.5]), np.array([cy - oy - 0.5]))[0])
-            h = h - pad
-            attribution = "Elevation: AWS Terrain Tiles (Mapzen)"
+            h, pad = heights_from_elevation(image_to_rgb(img), z, ox, oy, lat, lon, R, G)
+            attribution = ELEV_ATTRIBUTION
             texture, note = None, ""
             if "img" in self.plan:
                 timg, zi, iox, ioy, imiss, icount = self._mosaic("img")
                 if imiss < icount:
-                    ax, ay = world_px(lat + R / m_lat, lon - R / m_lon, zi)
-                    bx, by = world_px(lat - R / m_lat, lon + R / m_lon, zi)
-                    rect = QtCore.QRectF(ax - iox, ay - ioy, bx - ax, by - ay).toAlignedRect()
+                    rect = QtCore.QRectF(*imagery_rect(lat, lon, R, zi, iox, ioy)).toAlignedRect()
                     crop = timg.copy(rect)
                     size = min(4096, max(crop.width(), crop.height()))
                     texture = crop.scaled(size, size, Qt.AspectRatioMode.IgnoreAspectRatio,
@@ -565,52 +224,9 @@ class TerrainLoader(QtCore.QObject):
 
 def relief_image(h, cell):
     """Hillshaded, elevation-tinted texture from a height grid."""
-    dzdy, dzdx = np.gradient(h, cell, cell)
-    nrm = np.stack([-dzdx, dzdy, np.ones_like(h)], -1)
-    nrm /= np.linalg.norm(nrm, axis=-1, keepdims=True)
-    sun = np.array([-0.5, 0.5, 0.7])
-    sun /= np.linalg.norm(sun)
-    shade = np.clip(nrm @ sun, 0, 1) * 0.5 + 0.6
-    span = max(float(np.ptp(h)), 1.0)
-    f = ((h - h.min()) / span)[..., None]
-    low, mid, high = np.array([150, 178, 120]), np.array([214, 196, 150]), np.array([246, 244, 238])
-    col = np.where(f < 0.6, low + (mid - low) * (f / 0.6), mid + (high - mid) * ((f - 0.6) / 0.4))
-    rgb = np.clip(col * shade[..., None], 0, 255).astype(np.uint8)
-    rgb = np.ascontiguousarray(rgb)
+    rgb = relief_rgb(h, cell)
     img = QtGui.QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.shape[1] * 3, QtGui.QImage.Format.Format_RGB888).copy()
     return img.scaled(1024, 1024, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-
-
-def parse_latlon(text):
-    """'34.05, -118.24' / '34.05 -118.24' / '34.05N 118.24W' -> (lat, lon) or None."""
-    s = text.strip().upper()
-    m = re.findall(r"([-+]?\d+(?:\.\d+)?)\s*°?\s*([NSEW])?", s)
-    if len(m) < 2:
-        return None
-    vals = []
-    for num, hemi in m[:2]:
-        v = float(num)
-        if hemi in ("S", "W"):
-            v = -abs(v)
-        vals.append((v, hemi))
-    (a, ha), (b, hb) = vals
-    if ha in ("E", "W") or hb in ("N", "S"):
-        a, b = b, a
-    if not (-90 <= a <= 90 and -180 <= b <= 180):
-        return None
-    return a, b
-
-
-def gps_from_dataset(ds):
-    """Launch location from GPS columns in the log, if it has any."""
-    cols = {c.lower(): c for c in ds.df.columns}
-    lat = next((cols[c] for c in cols if re.fullmatch(r"(gps_)?lat(itude)?(_deg)?", c)), None)
-    lon = next((cols[c] for c in cols if re.fullmatch(r"(gps_)?(lon|lng|long|longitude)(_deg)?", c)), None)
-    if not lat or not lon:
-        return None
-    a, b = ds.array(lat), ds.array(lon)
-    ok = np.flatnonzero(np.isfinite(a) & np.isfinite(b) & ((a != 0) | (b != 0)))
-    return (float(a[ok[0]]), float(b[ok[0]])) if len(ok) else None
 
 
 # ----------------------------------------------------------------------------------------------
@@ -888,15 +504,10 @@ class Flight3DView(QtWidgets.QWidget):
         cur = self.ds_combo.currentData()
         self.ds_combo.blockSignals(True)
         self.ds_combo.clear()
-        best = None
         for ds in self.main.datasets.values():
-            cols = ds.df.columns
-            usable = any(c in cols for c in ("alt_m", "baro_alt_m", "north_m")) or "qw" in cols
-            if not usable:
-                continue
-            self.ds_combo.addItem(ds.label, ds.id)
-            if best is None and "alt_m" in cols and "qw" in cols:
-                best = ds.id
+            if usable_for_3d(ds):
+                self.ds_combo.addItem(ds.label, ds.id)
+        best = best_3d_dataset(self.main.datasets)
         i = self.ds_combo.findData(cur if cur is not None else best)
         self.ds_combo.setCurrentIndex(max(0, i))
         self.ds_combo.blockSignals(False)
@@ -938,23 +549,12 @@ class Flight3DView(QtWidgets.QWidget):
         self.event_combo.addItem("End", self.range[1])
 
     def _update_range(self):
-        a, b = self.track.span()
-        limits = [getattr(self.main, "crop", None)]
-        if self.flightonly_cb.isChecked():
-            limits.append(self.flight)
-        for lim in limits:
-            if lim and min(b, lim[1]) > max(a, lim[0]):
-                a, b = max(a, lim[0]), min(b, lim[1])
-        self.range = (a, b if b > a else a + 1e-3)
+        self.range = playback_range(self.track, getattr(self.main, "crop", None), self.flight,
+                                    self.flightonly_cb.isChecked())
 
     def path_span(self):
         """Time span the path is drawn over: the playback range, narrowed to the flight if asked."""
-        a, b = self.range
-        if self.pathflight_cb.isChecked() and self.flight:
-            a2, b2 = max(a, self.flight[0]), min(b, self.flight[1])
-            if b2 > a2:
-                return a2, b2
-        return a, b
+        return path_span(self.range, self.flight, self.pathflight_cb.isChecked())
 
     def _flightonly_changed(self, *_):
         if self.track is None or self.track.empty:
@@ -982,22 +582,12 @@ class Flight3DView(QtWidgets.QWidget):
 
     def _frame_scene(self):
         """Camera targets, observer spot, fog and future path for the current track."""
-        tr = self.track
-        a, b = self.path_span()
-        i0, i1 = np.searchsorted(tr.t, a), np.searchsorted(tr.t, b, "right")
-        idx = np.arange(i0, max(i1, i0 + 1))
-        lo, hi = tr.robust_extent(idx)
-        lo, hi = np.minimum(lo, 0), np.maximum(hi, 0)
-        size = float(np.max(hi - lo))
-        center = (lo + hi) / 2
-        self.root.setProperty("overviewTarget", QtGui.QVector3D(*map(float, center)))
-        ov = max(30.0, size * 1.25 + 20)
-        self.root.setProperty("defaultOverviewDist", ov)
-        self.root.setProperty("overviewDist", ov)
-        self.root.setProperty("fogFar", float(max(6000.0, ov * 6, size * 4)))
-        apogee = float(hi[1])
-        d = float(np.clip(0.45 * apogee, 60, 1500))
-        self._observer_xz = np.array([-0.35 * d, d]) / math.hypot(0.35, 1)
+        f = frame_scene(self.track, *self.path_span())
+        self.root.setProperty("overviewTarget", QtGui.QVector3D(*f["overview_target"]))
+        self.root.setProperty("defaultOverviewDist", f["overview_dist"])
+        self.root.setProperty("overviewDist", f["overview_dist"])
+        self.root.setProperty("fogFar", f["fog_far"])
+        self._observer_xz = np.array(f["observer_xz"])
         self._place_observer()
         self._scale_changed()
         self._rebuild_future()
@@ -1031,19 +621,16 @@ class Flight3DView(QtWidgets.QWidget):
         self.root.setProperty("rocketLength", L)
         self.root.setProperty("rocketRadius", D / 2)
         # onboard camera: just below the nose, between the +x and +z fins, looking aft
-        c = math.sqrt(0.5)
-        up, back = np.array([c, 0, c]), np.array([0, 1.0, 0])
-        right = np.cross(up, back)
-        self.root.setProperty("boardCamPos", QtGui.QVector3D(c * D * 0.9, L * 0.66, c * D * 0.9))
-        q = mat_to_quat(np.column_stack([right, up, back]))
-        self.root.setProperty("boardCamRot", QtGui.QQuaternion(*map(float, q)))
+        pos, q = onboard_camera(L, D)
+        self.root.setProperty("boardCamPos", QtGui.QVector3D(*pos))
+        self.root.setProperty("boardCamRot", QtGui.QQuaternion(*q))
         self._scale_changed()
 
     def _scale_changed(self, *_):
         s = self.scale_spin.value()
         L = self.len_spin.value()
         self.root.setProperty("rocketScale", s)
-        chase = max(3.0, 4.5 * L * s)
+        chase = chase_distance(L, s)
         self.root.setProperty("defaultChaseDist", chase)
         self.root.setProperty("chaseDist", chase)
         if self.track is not None and not self.track.empty:
@@ -1140,44 +727,14 @@ class Flight3DView(QtWidgets.QWidget):
             self.geom["dropGeom"].set_mesh([])
 
         self._update_hud(row_i, p, below)
-        launch = next((t for label, t in tr.events() if label == "Launch"), None) if tr.state is not None else None
+        launch = launch_time(tr)
         rel = f"   T{self.t - launch:+.2f}" if launch is not None else ""
         self.time_lbl.setText(f"t = {self.t:8.2f} s{rel}")
 
     def _update_hud(self, i, p, ground_y):
-        ds = self.track.ds
-        row = int(self.track.rows[i])
-
-        def val(col):
-            if col in ds.df:
-                v = ds.array(col)[row]
-                return v if np.isfinite(v) else None
-            return None
-
-        lines = []
-        st = self.track.state[i] if self.track.state is not None else None
-        if st is not None:
-            lines.append(f"<b>{STATE_NAMES.get(int(st), f'state {st}')}</b>")
-        agl = p[1] - ground_y + 0.15 if self.terrain is not None else None
-        alt = f"Alt     {p[1]:9.1f} m"
-        if agl is not None and abs(agl - p[1]) > 0.5:
-            alt += f"  ({agl:.0f} m AGL)"
-        lines.append(alt)
-        spd = val("speed_mps")
-        vd = val("vd_mps")
-        if spd is not None:
-            lines.append(f"Speed   {spd:9.1f} m/s")
-        if vd is not None:
-            lines.append(f"Climb   {-vd:+9.1f} m/s")
-        mach = val("mach")
-        if mach is not None:
-            lines.append(f"Mach    {mach:9.3f}")
-        lines.append(f"Range   {math.hypot(p[0], p[2]):9.1f} m")
-        tilt, roll = val("tilt_deg"), val("roll_deg")
-        if tilt is not None:
-            lines.append(f"Tilt    {tilt:9.1f}°")
-        if roll is not None:
-            lines.append(f"Roll    {roll:9.1f}°")
+        lines, has_state = hud_lines(self.track, i, p, ground_y if self.terrain is not None else None)
+        if has_state:
+            lines[0] = f"<b>{lines[0]}</b>"
         self.root.setProperty("hud", "<br>".join(lines).replace("  ", "&nbsp;&nbsp;"))
 
     # ---- terrain -----------------------------------------------------------------------------
@@ -1192,12 +749,7 @@ class Flight3DView(QtWidgets.QWidget):
             return
         radius = self.radius_spin.value() * 1000
         if radius <= 0:   # auto: cover the flight with some margin
-            if self.track is not None and not self.track.empty:
-                lo, hi = self.track.robust_extent()
-                horiz = float(np.max(np.abs(np.r_[lo[[0, 2]], hi[[0, 2]]])))
-                radius = float(np.clip(max(horiz * 1.6, hi[1] * 1.5, 1500), 1500, 15000))
-            else:
-                radius = 3000.0
+            radius = auto_terrain_radius(self.track)
         self.save_prefs()
         self.load_btn.setEnabled(False)
         self.site_status.setText(f"Loading {radius / 1000:.1f} km around {site[0]:.5f}, {site[1]:.5f}…")
@@ -1215,10 +767,7 @@ class Flight3DView(QtWidgets.QWidget):
         r.setProperty("terrainOn", True)
         r.setProperty("attribution", terrain.attribution)
         r.setProperty("fogFar", float(max(r.property("fogFar"), terrain.R * 2.5)))
-        extra = f" ({terrain.note})" if getattr(terrain, "note", "") else ""
-        self.site_status.setText(
-            f"Terrain {2 * terrain.R / 1000:.1f} km square, pad {terrain.pad_elev:.0f} m ASL, relief "
-            f"{np.nanmin(terrain.h):+.0f} to {np.nanmax(terrain.h):+.0f} m{extra}.")
+        self.site_status.setText(terrain_status(terrain))
         self._place_observer()
         if self.track is not None and not self.track.empty:
             self._apply()
