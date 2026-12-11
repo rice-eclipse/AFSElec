@@ -89,6 +89,34 @@ PRESETS = [
     ("High-g accel (nav)", ["high_g_accel_g"]),
     ("EKF load", ["ekf_load_pct"]),
 ]
+# Column groups for CSV export: (name, tooltip, column names or fnmatch patterns).
+# A group is offered only when the file has at least one of its columns.
+EXPORT_GROUPS = [
+    ("Raw sensors", "Sensor readings as logged: IMU, high-g accel, magnetometer, barometer",
+     ["imu_ax_g", "imu_ay_g", "imu_az_g", "imu_gx_dps", "imu_gy_dps", "imu_gz_dps",
+      "kx_ax_g", "kx_ay_g", "kx_az_g", "mag_x_G", "mag_y_G", "mag_z_G", "baro_mbar", "baro_alt_m",
+      "pressure_mbar", "high_g_accel_g"]),
+    ("Body rates & accel", "Body-frame angular rates and acceleration used by the EKF / control",
+     ["p_dps", "q_dps", "r_dps", "roll_rate_dps", "ax_mps2", "ay_mps2", "az_mps2"]),
+    ("Sensor biases", "EKF accelerometer and gyro bias estimates",
+     ["ba_x_mps2", "ba_y_mps2", "ba_z_mps2", "bg_x_dps", "bg_y_dps", "bg_z_dps"]),
+    ("Attitude", "Quaternion and Euler angles",
+     ["qw", "qx", "qy", "qz", "roll_deg", "pitch_deg", "yaw_deg", "tilt_deg", "tilt_az_deg"]),
+    ("Position & velocity", "EKF navigation solution",
+     ["north_m", "east_m", "alt_m", "vn_mps", "ve_mps", "vd_mps", "speed_mps", "baro_alt_m"]),
+    ("Uncertainty", "EKF standard deviations", ["*_std_*"]),
+    ("Aero / airdata", "Mach, dynamic pressure, static pressure", ["mach", "qbar_pa", "pressure_mbar"]),
+    ("Roll control", "Fin-tab command and roll controller signals",
+     ["tab_deg", "tab_us", "roll_test", "doublet", "roll_ctrl", "roll_angle_deg", "roll_cmd_deg",
+      "roll_rate_dps", "p_dps", "roll_deg", "mach", "qbar_pa"]),
+    ("Flight state", "Phase, state machine and event flags",
+     ["phase", "in_flight", "flight_state", "baro_locked", "high_g"]),
+    ("Power & temperature", "Bus voltage, current, power and temperatures",
+     ["bus_v", "current_ma", "power_mw", "*temp_c", "tmp117_c"]),
+    ("Diagnostics", "Sequence numbers, sample counts, EKF timing, dropped samples",
+     ["seq", "fresh", "ekf_load_pct", "ekf_max_us", "imu_n", "baro_n", "mag_n", "dropped"]),
+]
+
 # ----------------------------------------------------------------------------------------------
 # Column layouts the AFS flight software logs, for CSVs saved without a header row.
 # The current lists are read from the firmware source when it sits next to this viewer
@@ -2671,6 +2699,259 @@ class ColumnNamesDialog(QtWidgets.QDialog):
         return out
 
 
+class ExportCsvDialog(QtWidgets.QDialog):
+    """Pick the file, the row range and exactly which columns go into an exported CSV."""
+
+    def __init__(self, main, ds, ranges):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("Export CSV")
+        self.resize(600, 760)
+        lay = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QFormLayout()
+        self.file_combo = QtWidgets.QComboBox()
+        for d in main.datasets.values():
+            self.file_combo.addItem(d.label, d.id)
+        self.file_combo.setCurrentIndex(max(0, self.file_combo.findData(ds.id)))
+        if len(main.datasets) > 1:
+            form.addRow("File", self.file_combo)
+        else:
+            self.file_combo.hide()
+        self.range_combo = QtWidgets.QComboBox()
+        self.range_combo.addItems(ranges)
+        form.addRow("Rows", self.range_combo)
+        lay.addLayout(form)
+
+        gbox = QtWidgets.QGroupBox("Groups")
+        gbox.setToolTip("Tick a group to select all its columns, untick to deselect them.\n"
+                        "Groups combine: tick several to export their union.")
+        glay = QtWidgets.QVBoxLayout(gbox)
+        self.group_grid = QtWidgets.QGridLayout()
+        glay.addLayout(self.group_grid)
+        grow = QtWidgets.QHBoxLayout()
+        self.only_cb = QtWidgets.QCheckBox("Clicking a group replaces the selection")
+        self.only_cb.setToolTip("On: a group click selects just that group (plus the time column).\n"
+                                "Off: groups add to / remove from the current selection.")
+        self.only_cb.setChecked(main.settings.value("export/group_replaces", False, type=bool))
+        grow.addWidget(self.only_cb)
+        grow.addStretch(1)
+        save_b = QtWidgets.QPushButton("Save as group…")
+        save_b.setToolTip("Save the checked columns as your own group (right-click a saved group to delete it)")
+        save_b.clicked.connect(self._save_group)
+        grow.addWidget(save_b)
+        glay.addLayout(grow)
+        lay.addWidget(gbox)
+        self.group_boxes = []   # [(checkbox, [columns])]
+
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText("Filter columns…")
+        self.filter.setClearButtonEnabled(True)
+        lay.addWidget(self.filter)
+        self.list = QtWidgets.QListWidget()
+        lay.addWidget(self.list, 1)
+        row = QtWidgets.QHBoxLayout()
+        for text, tip, slot in (("All", "Check every shown column", lambda: self._check_shown(True)),
+                                ("None", "Uncheck every shown column", lambda: self._check_shown(False)),
+                                ("Plotted", "Check only the columns that are on a graph", self._check_plotted),
+                                ("Invert", "Flip every shown column", self._invert)):
+            b = QtWidgets.QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        lay.addLayout(row)
+        self.time_cb = QtWidgets.QCheckBox("Add a time_s column (seconds, as plotted) first")
+        self.time_cb.setChecked(main.settings.value("export/time_s", True, type=bool))
+        lay.addWidget(self.time_cb)
+        self.count = QtWidgets.QLabel()
+        lay.addWidget(self.count)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok |
+                                        QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        self.ok_btn = bb.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        self.ok_btn.setText("Export…")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+        self.file_combo.currentIndexChanged.connect(self._fill)
+        self.filter.textChanged.connect(self._apply_filter)
+        self.list.itemChanged.connect(self._update_count)
+        self.time_cb.toggled.connect(self._update_count)
+        self._fill()
+
+    def dataset(self):
+        return self.main.datasets.get(self.file_combo.currentData())
+
+    def _settings_key(self, ds):
+        import zlib   # stable across runs, unlike hash()
+        return "export/cols/%08x" % zlib.crc32("\x1f".join(ds.base_columns).encode())
+
+    def _fill(self, *_):
+        ds = self.dataset()
+        if ds is None:
+            return
+        saved = self.main.settings.value(self._settings_key(ds), None)
+        saved = set(json.loads(saved)) if saved else None
+        self.list.blockSignals(True)
+        self.list.clear()
+        for c in ds.df.columns:
+            label = c if c in ds.base_columns else f"{c}   (derived)"
+            u = unit_of(c)
+            if u:
+                label += f"   [{u}]"
+            it = QtWidgets.QListWidgetItem(label)
+            it.setData(Qt.ItemDataRole.UserRole, c)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            on = saved is None or c in saved
+            it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+            self.list.addItem(it)
+        self.list.blockSignals(False)
+        self._build_groups()
+        self._apply_filter()
+
+    # ---- groups ----
+    def _user_groups(self):
+        try:
+            return json.loads(self.main.settings.value("export/user_groups", "{}") or "{}")
+        except ValueError:
+            return {}
+
+    def _group_defs(self, ds):
+        """[(name, tooltip, [columns present in ds], user_defined)]"""
+        import fnmatch
+        cols = list(ds.df.columns)
+        out = []
+        for name, tip, pats in EXPORT_GROUPS:
+            hit = [c for c in cols if any(fnmatch.fnmatchcase(c, p) for p in pats)]
+            if hit:
+                out.append((name, tip, hit, False))
+        derived = [c for c in cols if c not in ds.base_columns]
+        if derived:
+            out.append(("Derived", "Columns you added with Data ▸ derived columns", derived, False))
+        for name, gcols in self._user_groups().items():
+            hit = [c for c in cols if c in set(gcols)]
+            if hit:
+                out.append((name, "Your saved group (right-click to delete):\n" + ", ".join(hit), hit, True))
+        return out
+
+    def _build_groups(self):
+        while self.group_grid.count():
+            w = self.group_grid.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        self.group_boxes = []
+        ds = self.dataset()
+        for i, (name, tip, cols, user) in enumerate(self._group_defs(ds)):
+            cb = QtWidgets.QCheckBox(("★ " if user else "") + name.replace("&", "&&") + f" ({len(cols)})")
+            cb.setToolTip(tip if user else f"{tip}\n" + ", ".join(cols))
+            cb.setTristate(True)
+            cb.clicked.connect(lambda _=False, cols=cols: self._toggle_group(cols))
+            if user:
+                cb.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                cb.customContextMenuRequested.connect(lambda _p, n=name, cb=cb: self._group_menu(n, cb))
+            self.group_grid.addWidget(cb, i // 3, i % 3)
+            self.group_boxes.append((cb, cols))
+
+    def _checked_set(self):
+        return set(self.columns())
+
+    def _toggle_group(self, cols):
+        on = self._checked_set()
+        turn_on = not all(c in on for c in cols)
+        ds = self.dataset()
+        keep = {ds.time_col} if ds.time_col else set()
+        if self.only_cb.isChecked():
+            want = set(cols) | keep
+            self._set_many((it, it.data(Qt.ItemDataRole.UserRole) in want) for it in self._items())
+            return
+        target = set(cols)
+        pairs = []
+        for it in self._items():
+            c = it.data(Qt.ItemDataRole.UserRole)
+            if c in target:
+                pairs.append((it, turn_on))
+            elif turn_on and c in keep:   # adding a group also keeps the raw time column
+                pairs.append((it, True))
+        self._set_many(pairs)
+
+    def _sync_groups(self):
+        on = self._checked_set()
+        for cb, cols in self.group_boxes:
+            n = sum(c in on for c in cols)
+            cb.setCheckState(Qt.CheckState.Checked if n == len(cols) else
+                             Qt.CheckState.Unchecked if n == 0 else Qt.CheckState.PartiallyChecked)
+
+    def _save_group(self):
+        cols = self.columns()
+        if not cols:
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, "Save group", f"Name for these {len(cols)} columns:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        groups = self._user_groups()
+        groups[name] = cols
+        self.main.settings.setValue("export/user_groups", json.dumps(groups))
+        self._build_groups()
+        self._sync_groups()
+
+    def _group_menu(self, name, cb):
+        m = QtWidgets.QMenu(self)
+        m.addAction(f"Delete group “{name}”", lambda: self._delete_group(name))
+        m.exec(QtGui.QCursor.pos())
+
+    def _delete_group(self, name):
+        groups = self._user_groups()
+        groups.pop(name, None)
+        self.main.settings.setValue("export/user_groups", json.dumps(groups))
+        self._build_groups()
+        self._sync_groups()
+
+    def _items(self, shown_only=False):
+        its = [self.list.item(i) for i in range(self.list.count())]
+        return [it for it in its if not (shown_only and it.isHidden())]
+
+    def _apply_filter(self, *_):
+        f = self.filter.text().strip().lower()
+        for it in self._items():
+            it.setHidden(bool(f) and f not in it.text().lower())
+        self._update_count()
+
+    def _set_many(self, pairs):
+        self.list.blockSignals(True)
+        for it, on in pairs:
+            it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+        self.list.blockSignals(False)
+        self._update_count()
+
+    def _check_shown(self, on):
+        self._set_many((it, on) for it in self._items(True))
+
+    def _invert(self):
+        self._set_many((it, it.checkState() != Qt.CheckState.Checked) for it in self._items(True))
+
+    def _check_plotted(self):
+        ds = self.dataset()
+        plotted = {s["key"][1] for p in self.main.panels for s in p.series if s["key"][0] == ds.id}
+        self._set_many((it, it.data(Qt.ItemDataRole.UserRole) in plotted) for it in self._items())
+
+    def columns(self):
+        return [it.data(Qt.ItemDataRole.UserRole) for it in self._items()
+                if it.checkState() == Qt.CheckState.Checked]
+
+    def _update_count(self, *_):
+        n, total = len(self.columns()), self.list.count()
+        self.count.setText(f"{n} of {total} columns selected")
+        self._sync_groups()
+        self.ok_btn.setEnabled(n > 0 or self.time_cb.isChecked())
+
+    def accept(self):
+        ds = self.dataset()
+        self.main.settings.setValue(self._settings_key(ds), json.dumps(self.columns()))
+        self.main.settings.setValue("export/time_s", self.time_cb.isChecked())
+        self.main.settings.setValue("export/group_replaces", self.only_cb.isChecked())
+        super().accept()
+
+
 class TextDialog(QtWidgets.QDialog):
     def __init__(self, parent, title, text):
         super().__init__(parent)
@@ -4672,25 +4953,20 @@ class MainWindow(QtWidgets.QMainWindow):
         ranges = ["Crop range" if self.crop else "Whole file", "Visible range"]
         if self.measure_on:
             ranges.append("A–B range")
-        rng, ok = QtWidgets.QInputDialog.getItem(self, "Export CSV", f"Rows of {ds.name}:", ranges, 0, False)
-        if not ok:
+        dlg = ExportCsvDialog(self, ds, ranges)
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
-        cols_opt, ok = QtWidgets.QInputDialog.getItem(
-            self, "Export CSV", "Columns:", ["All columns (incl. derived)", "Only plotted columns"], 0, False)
-        if not ok:
-            return
+        ds, rng, cols = dlg.dataset(), dlg.range_combo.currentText(), dlg.columns()
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export CSV", self._default_out(".csv"),
                                                         "CSV (*.csv)")
         if not path:
             return
         a, b = self.range_for(rng)
         i0, i1 = ds.index_range(a, b)
-        cols = list(ds.df.columns)
-        if cols_opt.startswith("Only"):
-            plotted = {s["key"][1] for p in self.panels for s in p.series if s["key"][0] == ds.id}
-            cols = [c for c in cols if c in plotted or c == ds.time_col]
         out = ds.df.iloc[i0:i1][cols].copy()
-        out.insert(0, "time_s", ds.time[i0:i1])
+        if dlg.time_cb.isChecked():
+            name = "time_s" if "time_s" not in out.columns else "time_s_plot"
+            out.insert(0, name, ds.time[i0:i1])
         out.to_csv(path, index=False)
         self.status.showMessage(f"Wrote {len(out):,} rows to {path}", 6000)
 
