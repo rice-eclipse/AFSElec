@@ -1,15 +1,19 @@
-// Tool windows: Compare flights, XY plot, Signal analysis, Roll / tab fit.
+// Tool windows: Compare flights, XY plot, Sample rate, Signal analysis, Roll / tab fit.
 // Each asks Python (afs_core) for its numbers and draws them.
 import { py } from "./rpc.js";
 import { Plot, makeCmap, withAlpha, fmtNum } from "./plot.js";
 import { h, ToolWindow, select, checkbox, numInput, download, copyText, toast, dialog, store, textDialog, alertBox } from "./ui.js";
 
-const open = { analysis: [], xy: [], compare: null, roll: null };
+const open = { analysis: [], xy: [], compare: null, roll: null, rate: null };
 
 export function openTool(app, kind, opts = {}) {
   if (kind === "compare") {
     if (open.compare) { open.compare.win.raise(); open.compare.refresh(); return open.compare; }
     return (open.compare = new CompareWindow(app));
+  }
+  if (kind === "rate") {
+    if (open.rate) { open.rate.win.raise(); return open.rate; }
+    return (open.rate = new SampleRateWindow(app));
   }
   if (kind === "roll") {
     if (open.roll) { open.roll.win.raise(); return open.roll; }
@@ -177,6 +181,110 @@ class XYWindow extends Tool {
   }
   onFiles() { this.fillFiles(); this.fillCols(false); }
   closed() { super.closed(); open.xy.splice(open.xy.indexOf(this), 1); }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sample rate: how often the log (or one column) got a new sample, at each time
+// ---------------------------------------------------------------------------------------------
+class SampleRateWindow extends Tool {
+  constructor(app) {
+    super(app, "Sample rate", { width: 1180, height: 760 }, "rate");
+    this.fileSel = h("select", { onchange: () => this.fillSources() });
+    this.srcSel = h("select", { onchange: () => this.schedule() });
+    this.rangeSel = select(["Visible range", "Crop range", "A–B range", "Whole file"], "Whole file", () => this.schedule());
+    this.winSel = h("select", { onchange: () => this.schedule(), title: "The rolling rate counts the samples in a centered window this long" });
+    this.inst = checkbox("Each interval (1/dt)", true, () => this.schedule(), "Also draw the rate between every pair of consecutive samples");
+    this.follow = checkbox("Follow the main view", true);
+    const bar = h("div", { class: "tool-row" }, "File", this.fileSel, "Samples of", this.srcSel, "Rows", this.rangeSel, "Window (s)", this.winSel, this.inst, this.follow,
+      h("span", { class: "grow" }), h("button", { onclick: () => this.p.canvas.toBlob((b) => download("sample_rate.png", b)) }, "PNG"));
+    const top = h("div", { class: "tool-plot", style: { flex: "2.4" } });
+    const bottom = h("div", { class: "tool-plot", style: { flex: "1" } });
+    this.summary = h("div", { class: "table-wrap", style: { flex: "1.3" } });
+    this.gaps = h("div", { class: "table-wrap", style: { flex: "1" } });
+    const side = h("div", { class: "tool-left", style: { width: "420px", borderRight: "none", borderLeft: "1px solid var(--border)" } },
+      this.summary, h("div", { class: "side-sub", style: { padding: "4px 10px 0" } }, "Gaps, longest first (click one to show it in the graphs)"), this.gaps);
+    this.info = h("div", { class: "tool-info" });
+    this.win.body.append(bar, h("div", { class: "tool-split" }, h("div", { class: "tool-main" }, top, bottom), side), this.info);
+    this.p = this.plot(top, { boxZoom: true, xlabel: "Time (s)", cursor: false, legendPos: "tr" });
+    this.p.axes[0].label = "Sample rate (Hz)";
+    this.hp = this.plot(bottom, { boxZoom: true, xlabel: "Interval between samples (ms)", cursor: false, legend: false });
+    this.hp.axes[0].label = "Count";
+    this.schedule = debounce(() => this.refresh(), 150);
+    this.init();
+  }
+  async init() {
+    this.fillFiles();
+    await this.fillSources(true);
+  }
+  fillFiles() {
+    const cur = this.fileSel.value;
+    this.fileSel.innerHTML = "";
+    for (const d of this.app.ds.values()) this.fileSel.appendChild(h("option", { value: d.id, selected: String(d.id) === cur }, d.label));
+    if (!cur && this.app.current !== null) this.fileSel.value = this.app.current;
+  }
+  async fillSources(first = false) {
+    const ds = this.app.ds.get(+this.fileSel.value);
+    if (!ds) { this.refresh(); return; }
+    const keep = this.srcSel.value;
+    const r = await py("rate_sources", { id: ds.id });
+    this.srcSel.innerHTML = "";
+    for (const c of r.sources) this.srcSel.appendChild(h("option", { value: c }, c));
+    if (keep && r.sources.includes(keep)) this.srcSel.value = keep;
+    if (first) {
+      this.winSel.innerHTML = "";
+      for (const w of r.windows) this.winSel.appendChild(h("option", { value: w, selected: w === r.window }, w));
+    }
+    this.refresh(true);
+  }
+  async refresh(fit = true) {
+    const ds = this.app.ds.get(+this.fileSel.value);
+    if (!ds || !this.srcSel.value) {
+      this.p.series = []; this.hp.series = []; this.p.draw(); this.hp.draw();
+      this.summary.innerHTML = ""; this.gaps.innerHTML = ""; this.info.textContent = "Open a file first.";
+      return;
+    }
+    const [a, b] = this.app.rangeFor(this.rangeSel.value);
+    const gen = (this._gen = (this._gen || 0) + 1);
+    const r = await py("rate_data", { id: ds.id, source: this.srcSel.value, a: num(a), b: num(b), window: +this.winSel.value || 0.5 });
+    if (gen !== this._gen) return;
+    this.r = r;
+    const th = this.app.theme;
+    const series = [];
+    if (this.inst.input.checked && r.t.length) series.push({ x: r.t, y: r.rate, color: withAlpha(th.series[0], 0.4), width: 1, name: "each interval (1/dt)" });
+    if (r.roll_t.length) series.push({ x: r.roll_t, y: r.roll_rate, color: th.series[1], width: 2.2, name: `samples per second (${this.winSel.value} s window)` });
+    r.segments.forEach(([t0, t1, hz], k) => {
+      if (Number.isFinite(hz)) series.push({ x: [t0, t1], y: [hz, hz], color: th.fg, width: 1.2, dash: true, name: "steady-rate stretches", legend: k === 0 });
+    });
+    this.p.series = series;
+    if (fit) this.p.fitAll(); else this.p.draw();
+    if (fit && r.yrange) { this.p.axes[0].range = r.yrange.slice(); this.p.draw(); }
+    this.hp.series = r.hist_counts.length ? [{ x: r.hist_edges, y: r.hist_counts, type: "step", color: th.series[0], fill: withAlpha(th.series[0], 0.3), width: 1.5, sorted: false }] : [];
+    this.hp.fitAll();
+    const tb = h("tbody");
+    for (const [k, v] of r.summary) tb.appendChild(h("tr", {}, h("td", {}, k), h("td", {}, v)));
+    this.summary.innerHTML = "";
+    this.summary.appendChild(h("table", { class: "grid", style: { width: "100%" } }, tb));
+    this.gaps.innerHTML = "";
+    if (r.gaps.length) {
+      const gb = h("tbody");
+      r.gaps.forEach(([t0, t1, len, missed]) => gb.appendChild(h("tr", { class: "click", title: "Show this gap in the graphs", onclick: () => this.showGap(t0, t1) },
+        h("td", {}, t0.toFixed(4)), h("td", {}, t1.toFixed(4)), h("td", {}, len), h("td", {}, `~${missed}`))));
+      this.gaps.appendChild(h("table", { class: "grid", style: { width: "100%" } },
+        h("thead", {}, h("tr", {}, h("th", {}, "From (s)"), h("th", {}, "To (s)"), h("th", {}, "Length"), h("th", {}, "Missed"))), gb));
+    } else this.gaps.appendChild(h("div", { class: "muted" }, "No gaps."));
+    this.info.textContent = r.info;
+    this.win.setTitle(`Sample rate · ${ds.label}`);
+  }
+  showGap(t0, t1) {
+    const pad = Math.max(10 * (t1 - t0), 0.25);
+    this.app.setX(t0 - pad, t1 + pad);
+  }
+  onView() {
+    this.restyle();
+    if (this.follow.input.checked && this.rangeSel.value !== "Whole file") this.schedule();
+  }
+  onFiles() { this.fillFiles(); this.fillSources(); }
+  closed() { super.closed(); open.rate = null; }
 }
 
 // ---------------------------------------------------------------------------------------------

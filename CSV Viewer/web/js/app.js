@@ -179,6 +179,8 @@ export class App {
       xyNew: { label: "New XY plot window", run: () => this.openTool("xy", { newWindow: true }) },
       roll: { label: "Roll / tab fit…", key: "Ctrl+Shift+R", run: () => this.openTool("roll"), tip: "Fit the fin tabs' roll response for roll_params.h" },
       view3d: { label: "3D flight view…", key: "Ctrl+3", run: () => this.openTool("3d"), tip: "Replay the flight as a 3D rocket" },
+      rate: { label: "Sample rate…", key: "Ctrl+Shift+H", run: () => this.openTool("rate"), tip: "How often the log (or one column) got a new sample, at each time: rate, steady stretches, gaps" },
+      reset: { label: "Reset (close all files and graphs)…", run: () => this.resetEverything(), tip: "Close every file and remove all graphs; settings are kept" },
       summary: { label: "Flight summary…", run: async () => textDialog("Flight summary", await py("flight_summary"), { filename: "flight_summary.txt" }) },
       colStats: { label: "Column statistics…", run: () => this.columnStats() },
       bring: { label: "Bring tool windows to front", key: "Ctrl+Shift+W", run: () => [...toolWindows].forEach((w) => w.raise()) },
@@ -190,11 +192,11 @@ export class App {
       return { label: a.label, key: a.key ? a.key.replace("Arrow", "") : "", action: a.run, checked: a.checked ? a.checked() : undefined, tip: a.tip, ...extra };
     };
     menuBar(this.el.menubar, [
-      { label: "File", items: () => [it("open"), "-", it("loadLayout"), it("saveLayout"), "-", it("png"), it("csv")] },
+      { label: "File", items: () => [it("open"), "-", it("loadLayout"), it("saveLayout"), "-", it("png"), it("csv"), "-", it("reset")] },
       { label: "View", items: () => [it("pan"), it("zoom"), it("cropSel"), "-", it("fit"), it("fitY"), it("zin"), it("zout"), it("back"), it("fwd"), "-", it("measure"), it("shade"), it("overview"), it("dark"), it("wheel")] },
       { label: "Data", items: () => [it("names"), "-", it("cropView"), it("cropAB", { disabled: !this.measure }), it("cropFlight"), it("autocrop"), it("undoCrop", { disabled: !this.cropHistory.length }), it("resetCrop", { disabled: !this.crop }), "-", it("derived"), { label: "Jump to event", sub: () => this._eventsMenu() }] },
       { label: "Graphs", items: () => [it("newGraph"), it("autoLayout"), { label: "Add preset graph", sub: () => this._presetsMenu() }, it("clearGraphs"), "-", it("fitGraphs"), it("defaultHeights"), it("taller"), it("shorter")] },
-      { label: "Tools", items: () => [it("analysis"), it("analysisNew"), it("compare"), it("xy"), it("xyNew"), it("roll"), it("view3d"), "-", it("summary"), it("colStats")] },
+      { label: "Tools", items: () => [it("analysis"), it("analysisNew"), it("compare"), it("xy"), it("xyNew"), it("roll"), it("view3d"), it("rate"), "-", it("summary"), it("colStats")] },
       { label: "Window", items: () => this._windowMenu() },
       { label: "Help", items: () => [it("help"), it("about")] },
     ]);
@@ -213,7 +215,9 @@ export class App {
     btn("fit"); btn("zin", "Zoom in"); btn("zout", "Zoom out"); btn("back", "Back"); sep();
     btn("measure", "Measure"); sep();
     btn("names", "Column names"); btn("cropView"); btn("cropFlight", "Crop to flight"); btn("undoCrop"); btn("resetCrop"); sep();
-    btn("analysis", "Analyze"); btn("compare", "Compare"); btn("roll", "Roll fit"); btn("view3d", "3D view");
+    btn("analysis", "Analyze"); btn("compare", "Compare"); btn("roll", "Roll fit"); btn("view3d", "3D view"); btn("rate", "Sample rate");
+    tb.appendChild(h("span", { class: "grow" }));
+    btn("reset", "Reset");   // far right, away from the everyday buttons
     this._syncToolbar();
   }
 
@@ -1293,6 +1297,20 @@ export class App {
     if (!this.panels.length) return;
     const c = stackCanvases(this.panels.map((p) => p.plot.canvas), this.theme.bg);
     c.toBlob((b) => download(`${this.currentDs()?.short || "graphs"}_graphs.png`, b));
+  }
+
+  /** Remove every open file and graph (and the tool windows that show them); settings are kept. */
+  async resetEverything() {
+    if (!this.ds.size && !this.panels.length) return;
+    const ok = await confirmBox("Reset", "Close every file and remove all graphs? Your settings are kept, and files on your computer are not touched.", "Reset");
+    if (!ok) return;
+    for (const w of [...toolWindows]) w.close();
+    this.clearPanels();
+    for (const id of [...this.ds.keys()]) await this.closeFile(id);
+    this.crop = null;
+    this.cropHistory = [];
+    await this._cropChanged();
+    toast("Closed all files and graphs");
   }
 
   async openTool(kind, opts = {}) {

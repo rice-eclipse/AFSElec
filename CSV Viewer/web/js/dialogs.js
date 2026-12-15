@@ -355,6 +355,7 @@ KEYS
   S flight-state shading on/off   D derived signal   G new empty graph   T dark/light theme
   Ctrl+0 fit all graphs to the window   Ctrl+Shift+Up / Down active graph taller / shorter
   Ctrl+Shift+A analysis   Ctrl+Shift+C compare   Ctrl+Shift+R roll fit   Ctrl+3 3D view
+  Ctrl+Shift+H sample rate      Reset (File menu / toolbar, far right): close all files and graphs
   Ctrl+Shift+W bring tool windows to front    F1 this help
 
 TOOLS
@@ -365,6 +366,10 @@ TOOLS
   * Roll / tab fit: fits the fin tabs' roll response for roll_params.h (download the header,
     the report and the fitted points), with a calculator.
   * 3D view: replays the flight as a 3D rocket over a blank floor or real terrain.
+  * Sample rate: how often the log got a new row at each time (every interval and a rolling
+    samples-per-second line), the stretches logged at a steady rate, the interval histogram and
+    the gaps (click one to zoom the graphs to it). Pick a column to see how often that sensor
+    actually updated (a new value, or a filled cell for columns logged with blanks, is a sample).
 
 THIS IS THE WEB VERSION
   It runs the same Python code as the desktop app (afs_core) inside your browser with Pyodide.

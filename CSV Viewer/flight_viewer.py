@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from afs_core import analysis as an  # noqa: E402
 from afs_core import analysis_views as av  # noqa: E402
 from afs_core import dataset as dsm  # noqa: E402
+from afs_core import sample_rate as sr  # noqa: E402
 from afs_core.dataset import Dataset, write_csv_header  # noqa: E402
 from afs_core.tables import (  # noqa: E402
     ALIGN_MODES, APP_NAME, AUTO_LAYOUT_MAX, DERIVED_HELP, DIVERGING, FILTER_KINDS, PRESETS, SEQ_BLUE,
@@ -909,6 +910,193 @@ class XYWindow(ToolWindow):
         self.info.setText(f"{total:,} points, {span}.   ● start   ■ end")
         self.pw.setAspectLocked(self.aspect_cb.isChecked())
         self.pw.autoRange()
+
+
+class SampleRateWindow(ToolWindow):
+    """How often the log (or one column) got a new sample, over time (afs_core.sample_rate)."""
+
+    RANGES = ["Visible range", "Crop range", "A–B range", "Whole file"]
+
+    def __init__(self, main):
+        super().__init__(main, "Sample rate")
+        self.resize(1180, 760)
+        lay = QtWidgets.QVBoxLayout(self)
+        row = QtWidgets.QHBoxLayout()
+        self.ds_combo = QtWidgets.QComboBox()
+        self.src_combo = QtWidgets.QComboBox()
+        self.src_combo.setMinimumContentsLength(18)
+        self.range_combo = QtWidgets.QComboBox()
+        self.range_combo.addItems(self.RANGES)
+        self.range_combo.setCurrentText("Whole file")
+        self.win_combo = QtWidgets.QComboBox()
+        self.win_combo.addItems(sr.WINDOWS)
+        self.win_combo.setCurrentText(sr.DEFAULT_WINDOW)
+        self.win_combo.setToolTip("The rolling rate counts the samples in a centered window this long")
+        self.inst_cb = QtWidgets.QCheckBox("Each interval (1/dt)")
+        self.inst_cb.setChecked(True)
+        self.inst_cb.setToolTip("Also draw the rate between every pair of consecutive samples")
+        self.follow_cb = QtWidgets.QCheckBox("Follow the main view")
+        self.follow_cb.setChecked(True)
+        for w, label in ((self.ds_combo, "File"), (self.src_combo, "Samples of"), (self.range_combo, "Rows"),
+                         (self.win_combo, "Window (s)")):
+            row.addWidget(QtWidgets.QLabel(label))
+            row.addWidget(w, 1 if w is not self.win_combo else 0)
+        row.addWidget(self.inst_cb)
+        row.addWidget(self.follow_cb)
+        lay.addLayout(row)
+
+        split = QtWidgets.QSplitter(Qt.Orientation.Horizontal)
+        plots = QtWidgets.QSplitter(Qt.Orientation.Vertical)
+        self.pw = pg.PlotWidget()
+        self.pw.showGrid(x=True, y=True, alpha=0.12)
+        self.pw.setLabel("bottom", "Time (s)")
+        self.pw.setLabel("left", "Sample rate (Hz)")
+        self.hw = pg.PlotWidget()
+        self.hw.showGrid(x=True, y=True, alpha=0.12)
+        self.hw.setLabel("bottom", "Interval between samples (ms)")
+        self.hw.setLabel("left", "Count")
+        plots.addWidget(self.pw)
+        plots.addWidget(self.hw)
+        plots.setSizes([520, 220])
+        split.addWidget(plots)
+        side = QtWidgets.QWidget()
+        sl = QtWidgets.QVBoxLayout(side)
+        sl.setContentsMargins(0, 0, 0, 0)
+        self.summary = QtWidgets.QTableWidget(0, 2)
+        self.summary.setHorizontalHeaderLabels(["", "Value"])
+        self.summary.verticalHeader().setVisible(False)
+        self.summary.horizontalHeader().setStretchLastSection(True)
+        self.summary.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        sl.addWidget(self.summary, 3)
+        sl.addWidget(QtWidgets.QLabel("Gaps, longest first (double-click to show it in the graphs)"))
+        self.gaps = QtWidgets.QTableWidget(0, 4)
+        self.gaps.setHorizontalHeaderLabels(["From (s)", "To (s)", "Length", "Missed"])
+        self.gaps.verticalHeader().setVisible(False)
+        self.gaps.horizontalHeader().setStretchLastSection(True)
+        self.gaps.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.gaps.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.gaps.cellDoubleClicked.connect(self._show_gap)
+        sl.addWidget(self.gaps, 2)
+        split.addWidget(side)
+        split.setSizes([760, 400])
+        lay.addWidget(split, 1)
+        self.info = QtWidgets.QLabel()
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(150)
+        self._timer.timeout.connect(self.refresh)
+        self.ds_combo.currentIndexChanged.connect(self._fill_sources)
+        for w in (self.src_combo, self.range_combo, self.win_combo):
+            w.currentIndexChanged.connect(self._timer.start)
+        self.inst_cb.toggled.connect(self._timer.start)
+        self.listen(main.view_changed, self._view_changed)
+        self.listen(main.files_changed, self._fill_files)
+        self._fill_files()
+
+    def _fill_files(self):
+        cur = self.ds_combo.currentData()
+        if cur is None and self.main.current_dataset() is not None:
+            cur = self.main.current_dataset().id
+        self.ds_combo.blockSignals(True)
+        self.ds_combo.clear()
+        for ds in self.main.datasets.values():
+            self.ds_combo.addItem(ds.label, ds.id)
+        i = self.ds_combo.findData(cur)
+        self.ds_combo.setCurrentIndex(max(i, 0))
+        self.ds_combo.blockSignals(False)
+        self._fill_sources()
+
+    def _fill_sources(self):
+        ds = self.main.datasets.get(self.ds_combo.currentData())
+        keep = self.src_combo.currentText()
+        self.src_combo.blockSignals(True)
+        self.src_combo.clear()
+        if ds is not None:
+            self.src_combo.addItems(sr.sources(ds))
+            if keep and self.src_combo.findText(keep) >= 0:
+                self.src_combo.setCurrentText(keep)
+        self.src_combo.blockSignals(False)
+        self.refresh()
+
+    def _view_changed(self, *_):
+        if self.follow_cb.isChecked() and self.range_combo.currentText() != "Whole file":
+            self._timer.start()
+        else:
+            self._style()
+
+    def _range(self):
+        name = self.range_combo.currentText()
+        if name == "Whole file":
+            return -math.inf, math.inf
+        if name.startswith("Crop"):
+            return self.main.crop or (-math.inf, math.inf)
+        return self.main.range_for(name)
+
+    def _style(self):
+        th = self.main.theme
+        for w in (self.pw, self.hw):
+            w.setBackground(th["bg"])
+            for name in ("left", "bottom"):
+                w.getAxis(name).setPen(th["fg2"])
+                w.getAxis(name).setTextPen(th["fg2"])
+        return th
+
+    def refresh(self):
+        ds = self.main.datasets.get(self.ds_combo.currentData())
+        th = self._style()
+        self.pw.clear()
+        self.hw.clear()
+        self.summary.setRowCount(0)
+        self.gaps.setRowCount(0)
+        if ds is None or not self.src_combo.currentText():
+            self.info.setText("Open a file first.")
+            return
+        a, b = self._range()
+        r = sr.rate_data(ds, self.src_combo.currentText(), a, b, float(self.win_combo.currentText()))
+        self._r = r
+        legend = self.pw.addLegend(offset=(-8, 6))
+        legend.setLabelTextColor(th["fg"])
+        if self.inst_cb.isChecked() and len(r["t"]):
+            c = QtGui.QColor(th["series"][0])
+            c.setAlphaF(0.35)
+            item = self.pw.plot(r["t"], r["rate"], pen=pg.mkPen(c, width=1), connect="finite",
+                                name="each interval (1/dt)")
+            item.setDownsampling(auto=True, method="peak")
+            item.setClipToView(True)
+        if len(r["roll_t"]):
+            self.pw.plot(r["roll_t"], r["roll_rate"], pen=pg.mkPen(th["series"][1], width=2.2), connect="finite",
+                         name=f"samples per second ({self.win_combo.currentText()} s window)")
+        for k, (t0, t1, hz) in enumerate(r["segments"]):
+            if math.isfinite(hz):
+                self.pw.plot([t0, t1], [hz, hz], pen=pg.mkPen(th["fg"], width=1.2, style=Qt.PenStyle.DashLine),
+                             name="steady-rate stretches" if k == 0 else None)
+        self.pw.enableAutoRange()
+        if r["yrange"]:
+            self.pw.setYRange(*r["yrange"], padding=0)
+        if len(r["hist_counts"]):
+            self.hw.plot(r["hist_edges"], r["hist_counts"], stepMode="center", fillLevel=0,
+                         pen=pg.mkPen(th["series"][0], width=1.5), brush=pg.mkBrush(th["series"][0] + "55"))
+            self.hw.enableAutoRange()
+        self.summary.setRowCount(len(r["summary"]))
+        for i, (k, v) in enumerate(r["summary"]):
+            self.summary.setItem(i, 0, QtWidgets.QTableWidgetItem(k))
+            self.summary.setItem(i, 1, QtWidgets.QTableWidgetItem(v))
+        self.summary.resizeColumnToContents(0)
+        self.gaps.setRowCount(len(r["gaps"]))
+        for i, (t0, t1, length, missed) in enumerate(r["gaps"]):
+            for j, v in enumerate((f"{t0:.4f}", f"{t1:.4f}", length, f"~{missed}")):
+                self.gaps.setItem(i, j, QtWidgets.QTableWidgetItem(v))
+        self.gaps.resizeColumnsToContents()
+        self.info.setText(r["info"])
+        self.setWindowTitle(f"Sample rate · {ds.label} — {APP_NAME}")
+
+    def _show_gap(self, row, _col):
+        t0, t1 = self._r["gaps"][row][:2]
+        pad = max(10 * (t1 - t0), 0.25)
+        self.main.set_x(t0 - pad, t1 + pad)
 
 
 class Flight3DWindow(ToolWindow):
@@ -2121,6 +2309,7 @@ KEYS
   Ctrl+K crop to view   Ctrl+Shift+K crop to A–B   Ctrl+Z undo crop   Ctrl+R reset crop
   S flight-state shading on/off   D derived signal   G new empty graph   T dark/light theme
   Ctrl+0 fit all graphs to the window   Ctrl+Shift+Up / Down active graph taller / shorter
+  Ctrl+Shift+H sample rate      Reset (File menu / toolbar, far right): close all files and graphs
 
 ANALYSIS  (Tools ▸ Analyze signals, Ctrl+Shift+A, or "Analyze…" in a graph's Series menu)
   * Works on the ticked signals over the visible range, crop, A–B or whole file, and follows
@@ -2134,6 +2323,15 @@ ANALYSIS  (Tools ▸ Analyze signals, Ctrl+Shift+A, or "Analyze…" in a graph's
   * Rolling stats and Filter: preview, then "Add … to graphs" makes them derived signals
   * Analysis / XY / Compare open as normal windows (own taskbar + Alt+Tab entry). Window menu
     or Ctrl+Shift+W brings them all back to the front.
+
+SAMPLE RATE  (Tools ▸ Sample rate, Ctrl+Shift+H)
+  * How often the log got a new row, at each time: every interval (1/dt) and a rolling
+    samples-per-second line, with the stretches logged at a steady rate (e.g. 10 Hz on the pad,
+    200 Hz in flight).
+  * Pick a column instead to see how often that sensor actually updated: a new value counts as a
+    sample (or a filled cell, for columns logged with blanks in between).
+  * Summary (typical / average rate, jitter, ...), histogram of the intervals, and the gaps
+    (intervals much longer than the ones around them); double-click a gap to zoom the graphs to it.
 
 ROLL / TAB FIT  (Tools ▸ Roll / tab fit, Ctrl+Shift+R)
   * Fits roll_accel = B_δ·qbar·tab − B_p·(qbar/V)·p + B_0·qbar to the roll-test rows (or a crop,
@@ -2481,6 +2679,9 @@ class MainWindow(QtWidgets.QMainWindow):
         act(f, "Export graphs as PNG…", self.export_png, "Ctrl+P", "Save an image of all graphs")
         act(f, "Export data as CSV…", self.export_csv, "Ctrl+E", "Save cropped / selected data to CSV")
         f.addSeparator()
+        self.reset_act = act(f, "Reset (close all files and graphs)…", self.reset_everything, None,
+                             "Close every file and remove all graphs; settings are kept")
+        f.addSeparator()
         act(f, "Quit", self.close, "Ctrl+Q")
         tbar.addSeparator()
 
@@ -2579,6 +2780,9 @@ class MainWindow(QtWidgets.QMainWindow):
             "per m/s, trim, damping, servo delay, with fits vs speed and a calculator", toolbar=True)
         act(tl, "3D flight view…", self.open_3d, "Ctrl+3",
             "Replay the flight as a 3D rocket over a blank floor or real terrain", toolbar=True)
+        act(tl, "Sample rate…", self.open_sample_rate, "Ctrl+Shift+H",
+            "How often the log (or one column) got a new sample, at each time: rate, steady stretches, gaps",
+            toolbar=True)
         act(tl, "Flight summary…", self.flight_summary, None, "Key numbers for each open file")
         act(tl, "Column statistics…", self.column_stats, None, "Statistics of every column over the range")
 
@@ -2592,6 +2796,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         h = mb.addMenu("&Help")
         act(h, "Mouse && keyboard…", lambda: TextDialog(self, "Mouse & keyboard", HELP_TEXT).exec(), "F1")
+        spacer = QtWidgets.QWidget()
+        spacer.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
+        tbar.addWidget(spacer)
+        reset_btn = QtGui.QAction("Reset", self)
+        reset_btn.setToolTip("Close every file and remove all graphs (settings are kept)")
+        reset_btn.triggered.connect(self.reset_everything)
+        tbar.addAction(reset_btn)   # far right, away from the everyday buttons
         self._update_mode_label()
 
     # ---- theme ------------------------------------------------------------------------
@@ -3859,6 +4070,35 @@ class MainWindow(QtWidgets.QMainWindow):
             m.addAction(f"{t:9.3f} s   {name}", lambda t=t: self.center_view(t))
 
     # ---- tools ------------------------------------------------------------------------
+    def open_sample_rate(self):
+        if not self.datasets:
+            return
+        w = self._existing(SampleRateWindow) or SampleRateWindow(self)
+        w.bring_up()
+        return w
+
+    def reset_everything(self):
+        """Remove every open file and graph (and the tool windows that show them); settings are kept."""
+        if not self.datasets and not self.panels:
+            return
+        ok = QtWidgets.QMessageBox.question(
+            self, "Reset", "Close every file and remove all graphs?\n\nYour settings are kept, and files on disk "
+            "are not touched.",
+            QtWidgets.QMessageBox.StandardButton.Reset | QtWidgets.QMessageBox.StandardButton.Cancel,
+            QtWidgets.QMessageBox.StandardButton.Cancel)
+        if ok != QtWidgets.QMessageBox.StandardButton.Reset:
+            return
+        for w in list(self._tool_windows):
+            w.close()
+        self.clear_panels()
+        for ds in list(self.datasets.values()):
+            self.close_file(ds)
+        self.crop, self.crop_history = None, []
+        self.view_hist, self.view_pos = [], -1
+        self.refresh_all()
+        self._update_mode_label()
+        self.status.showMessage("Closed all files and graphs", 5000)
+
     def open_xy(self, new_window=False):
         if not self.datasets:
             return
