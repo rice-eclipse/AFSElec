@@ -23,6 +23,7 @@ from afs_core import analysis as an
 from afs_core import analysis_views as av
 from afs_core import dataset as dsm
 from afs_core import flight3d_model as f3
+from afs_core import sample_rate as sr
 from afs_core import tables as tb
 from afs_core.dataset import Dataset
 
@@ -420,6 +421,17 @@ def xy_defaults(id):
 def xy_data(ids, xc, yc, a, b, color_by_time=False):
     a, b = _span(a, b)
     return av.xy_data([DATASETS[i] for i in ids], xc, yc, a, b, color_by_time)
+
+
+@api
+def rate_sources(id):
+    return dict(sources=sr.sources(DATASETS[id]), windows=sr.WINDOWS, window=sr.DEFAULT_WINDOW)
+
+
+@api
+def rate_data(id, source, a, b, window=0.5):
+    a, b = _span(a, b)
+    return sr.rate_data(DATASETS[id], source, a, b, float(window))
 
 
 def _signal(key, a, b, whole=False):

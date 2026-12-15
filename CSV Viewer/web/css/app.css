@@ -210,3 +210,5 @@ table.grid td.b { font-weight: 700; }
 .attrib { position: absolute; right: 6px; bottom: 4px; color: #fff; font-size: 10px; text-shadow: 0 0 3px #000; pointer-events: none; }
 .controls3d { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 6px 10px; border-top: 1px solid var(--border); flex: none; }
 .controls3d input[type=range] { flex: 1; min-width: 160px; }
+table.grid tr.click { cursor: pointer; }
+table.grid tr.click:hover td { background: var(--hover); }
