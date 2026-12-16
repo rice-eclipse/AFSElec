@@ -26,11 +26,13 @@ import os
 import sys
 
 import numpy as np
-import pyqtgraph as pg
-from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 # The data side (reading logs, events, derived signals, statistics, spectra ...) is the afs_core
 # package next to this file, shared with the web viewer (web/). This module is the desktop UI.
+#
+# Imported BEFORE Qt on purpose: once PySide6 is loaded, it reads the source file of every module
+# imported after it (to check whether it uses PySide). For pandas / scipy that is hundreds of
+# files, which can make startup take minutes on a cold disk or with a virus scanner.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from afs_core import analysis as an  # noqa: E402
 from afs_core import analysis_views as av  # noqa: E402
@@ -41,6 +43,9 @@ from afs_core.tables import (  # noqa: E402
     ALIGN_MODES, APP_NAME, AUTO_LAYOUT_MAX, DERIVED_HELP, DIVERGING, FILTER_KINDS, PRESETS, SEQ_BLUE,
     STATE_COLUMNS, STATE_NAMES, STATE_SHADE_SLOT, THEMES, afs_column_layouts, export_groups, fmt, fmt_t,
     format_name, is_angle, preset_columns, series_label, unit_of)
+
+import pyqtgraph as pg  # noqa: E402
+from pyqtgraph.Qt import QtCore, QtGui, QtWidgets  # noqa: E402
 
 Qt = QtCore.Qt
 SERIES_MIME = "application/x-afs-series"
